@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/unlimit-dark.svg">
-    <img src="docs/unlimit-light.svg" alt="unlimit" width="420">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/wordmark-dark.svg">
+    <img src="docs/wordmark-light.svg" alt="unlimit" width="420">
   </picture>
 </p>
 
