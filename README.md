@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-    <img src="docs/logo-light.svg" alt="unlimit" width="420">
-  </picture>
+  <img src="docs/logo.svg" alt="unlimit" width="420">
 </p>
 
 <p align="center">Обход лимитов оператора через CDN МТС</p>
