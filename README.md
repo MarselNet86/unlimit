@@ -1,8 +1,11 @@
-# unlimit
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="unlimit" width="420">
+  </picture>
+</p>
 
-Обход лимитов оператора через CDN МТС
-
-![Обычный VPN упирается в лимит оператора, unlimit идёт через CDN МТС](docs/scheme.svg)
+<p align="center">Обход лимитов оператора через CDN МТС</p>
 
 ## Что нужно
 
