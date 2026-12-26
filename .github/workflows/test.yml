@@ -1,0 +1,90 @@
+# End-to-end test of the installer behind a fake CDN edge, on amd64. Runs only by hand.
+# Ubuntu: a separate runner for every scenario. Debian has no runners, so every scenario gets
+# a fresh container with systemd. Two scenarios need a real machine and run only in
+# tests/run-vm.sh: ram512 and reboot with a power cut.
+name: test
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Scenarios as a JSON list, see tests/e2e.sh --list"
+        required: false
+        default: '["main","port443","busy443","nginx80","ufw","noipv6","dpkglock","emptylists","interactive","wronghost","release","slow","cdndown","aborted","strict","limits"]'
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck -x install/install.sh agent/cdn tests/*.sh
+
+  ubuntu:
+    needs: shellcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        scenario: ${{ fromJSON(inputs.scenarios) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # runners ship with web servers and tools a fresh server does not have
+      - name: Make the runner look like a fresh server
+        run: |
+          sudo systemctl stop nginx apache2 2>/dev/null || true
+          sudo apt-get purge -y -qq 'nginx*' 'libnginx-mod*' 'apache2*' unzip qrencode >/dev/null || true
+          sudo rm -rf /etc/nginx /var/lib/nginx /var/log/nginx /var/www/html
+          if command -v nginx; then exit 1; fi
+
+      - name: Run ${{ matrix.scenario }}
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: sudo bash tests/e2e.sh "$SCENARIO"
+
+  debian:
+    needs: shellcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [12, 13]
+        scenario: ${{ fromJSON(inputs.scenarios) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # the tools a Debian cloud image has; empty package lists and no ban on starting services
+      - name: Build a Debian ${{ matrix.version }} container with systemd
+        run: |
+          docker build -t cdn-test - <<'EOF'
+          FROM debian:${{ matrix.version }}
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                systemd systemd-sysv dbus iproute2 procps curl openssl ca-certificates \
+              && rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d
+          CMD ["/sbin/init"]
+          EOF
+          docker run -d --name cdn-test --privileged --cgroupns=private \
+            --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -v "$PWD:/root/repo:ro" cdn-test
+          docker exec cdn-test sh -c 'for i in $(seq 60); do
+            case "$(systemctl is-system-running)" in running|degraded) exit 0 ;; esac; sleep 1; done; exit 1'
+
+      - name: Run ${{ matrix.scenario }}
+        run: docker exec cdn-test bash /root/repo/tests/e2e.sh "$SCENARIO"
+
+      # a container restart clears /run and starts systemd again, like a reboot
+      - name: Restart the container
+        if: matrix.scenario == 'main'
+        run: |
+          docker exec cdn-test bash /root/repo/tests/e2e.sh reboot
+          docker restart cdn-test
+          sleep 5
+          docker exec cdn-test bash /root/repo/tests/e2e.sh reboot-after
