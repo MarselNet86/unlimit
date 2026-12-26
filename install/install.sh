@@ -160,6 +160,7 @@ install_packages() {
 		# пустые списки пакетов или прерванная установка в прошлый раз
 		dpkg --configure -a >/dev/null 2>&1 </dev/null || true
 		apt update || true
+		apt --fix-broken install || true # после обрыва apt не ставит ничего, пока не доставит начатое
 		if ! apt install "${need[@]}"; then
 			# без QR-кода жить можно, без остального нет
 			mapfile -t need < <(printf '%s\n' "${need[@]}" | grep -vx qrencode)

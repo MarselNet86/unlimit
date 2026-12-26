@@ -14,6 +14,8 @@
 #   origin-silent  сервер принимает соединение и молчит, ответ 504
 #   cache          в панели включено кэширование без оглядки на заголовки сервера
 #   ignore-query   в панели включено «не учитывать параметры запроса»
+#   drop-held      раз в секунду край теряет одно соединение с сервером, в котором кусок отправки
+#                  получил ответ 200 и ждёт дальше (не работает с EDGE_NETNS=1)
 #   latency ЧИСЛО  каждый запрос идёт дольше на столько миллисекунд
 #
 # Переменные: EDGE_NAMES (имена через пробел, первое основное), EDGE_ORIGIN_PORT (8443),
@@ -45,7 +47,7 @@ EDGE_NAME=${EDGE_NAMES%% *}
 EDGE_ORIGIN_PORT=${EDGE_ORIGIN_PORT:-8443}
 EDGE_NETNS=${EDGE_NETNS:-0}
 EDGE_CA=/usr/local/share/ca-certificates/cdn-test-ca.crt
-FAULTS="origin-down origin-silent cache ignore-query latency"
+FAULTS="origin-down origin-silent cache ignore-query drop-held latency"
 
 # Адреса имитации. «Телефон» живёт в своём сетевом пространстве без маршрута по умолчанию:
 # ему доступен только край, поэтому всё, что он скачал, прошло через туннель
@@ -203,7 +205,7 @@ ca_up() {
 fault_get() { sed -n "s/^$1=//p" "$EDGE/faults" 2>/dev/null; }
 
 edge_conf() {
-	local listen http2="" origin key ignore="" delay="" ms
+	local listen http2="" origin key ignore="" delay="" ms pass=https://origin pieces=""
 	if [ "$EDGE_NETNS" = 1 ]; then
 		listen="listen 443 ssl" origin=$IP_HOST:$EDGE_ORIGIN_PORT
 	else
@@ -224,6 +226,15 @@ edge_conf() {
 		ignore="proxy_ignore_headers Cache-Control Expires X-Accel-Expires Set-Cookie; proxy_cache_valid any 1h;"
 	ms=$(fault_get latency)
 	[ -n "$ms" ] && delay="auth_request /__delay;"
+	if [ -n "$(fault_get drop-held)" ]; then
+		# куски отправки (/путь/сессия/номер) идут с отдельного адреса и со своим запасом соединений,
+		# чтобы не перепутать их со скачиваниями
+		pass="https://\$up"
+		pieces="map \$uri \$up { default origin; ~/[0-9]+\$ pieces; }
+	map \$uri \$from { default 127.0.0.1; ~/[0-9]+\$ 127.0.0.2; }
+	upstream pieces { server $origin; keepalive 64; keepalive_requests 100000; keepalive_timeout 40s; }
+	proxy_bind \$from;"
+	fi
 	cat <<EOF
 user www-data;
 # один процесс: запас соединений с сервером у каждого свой, а здесь он должен быть общим для всех
@@ -239,6 +250,7 @@ http {
 	log_format edge '\$msec \$status \$request_method \$uri \$request_time \$upstream_cache_status'
 		' \$connection \$connection_requests \$request_length \$bytes_sent \$repeated';
 	access_log $EDGE/access.log edge;
+	$pieces
 	server_tokens off;
 	client_body_temp_path $EDGE/tmp/body;
 	proxy_temp_path $EDGE/tmp/proxy;
@@ -272,7 +284,7 @@ http {
 
 		location / {
 			$delay
-			proxy_pass https://origin;
+			proxy_pass $pass;
 			proxy_http_version 1.1;
 			proxy_ssl_server_name on;
 			proxy_ssl_name \$host;
@@ -387,6 +399,24 @@ edge_fault() {
 	sed -i "/^$name=/d" "$EDGE/faults"
 	[ "$value" = off ] || echo "$name=$value" >>"$EDGE/faults"
 	edge_restart
+	[ "$name" != drop-held ] || [ "$value" = off ] || drop_held >/dev/null 2>&1 &
+}
+# drop_held: пока поломка включена, раз в секунду рвёт одно соединение, по которому край ничего не слал
+# больше 4 секунд, а от сервера недавно что-то пришло: кусок ждёт, и сервер держит его нулями
+drop_held() {
+	local port
+	: >>"$EDGE/dropped"
+	while [ -n "$(fault_get drop-held)" ]; do
+		port=$(ss -OHtni state established "src 127.0.0.2 and dport = :$EDGE_ORIGIN_PORT" | awk '
+			match($0, /lastsnd:[0-9]+/) { sent = substr($0, RSTART + 8, RLENGTH - 8) }
+			match($0, /lastrcv:[0-9]+/) { got = substr($0, RSTART + 8, RLENGTH - 8) }
+			sent > 4000 && got < 3500 { n = split($3, a, ":"); print a[n] }
+			{ sent = 0; got = 99999 }' | shuf -n 1)
+		if [ -n "$port" ]; then
+			ss -K state established "src 127.0.0.2 and sport = :$port" && echo "$port" >>"$EDGE/dropped"
+		fi
+		sleep 1
+	done
 }
 
 # новые соединения сразу принимают новые процессы, прежние через 30 с останавливаются. Не

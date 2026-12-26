@@ -1623,6 +1623,14 @@ scenario_slow() {
 		done
 	done
 
+	section "Край теряет соединения с сервером, в которых кусок отправки уже получил 200 и ждёт"
+	edge_fault drop-held on
+	for core in $CORE_OLD $CORE_NEW; do
+		check "Xray $core: соединился" start_json "$core" || continue
+		check "Xray $core: 40 МБ получателю, который читает 600 КБ/с, дошли" dropped_ok
+	done
+	edge_fault off
+
 	section "20 отправок по 40 МБ получателям, которые читают 100 КБ/с"
 	for core in $CORE_OLD $CORE_NEW; do
 		check "Xray $core: соединился" start_json "$core" || continue
@@ -1687,7 +1695,34 @@ scenario_capacity() {
 }
 clean_restart() { systemctl restart cdn && wait_for 20 cdn status >/dev/null && limits_fit "$1"; }
 only_ours_killed() { ! journalctl -qk --no-pager -b | grep -iE 'oom-kill' | grep -vE '/cdn(-web)?\.service'; }
-reachable_under_load() { # under_load ЧТО-ГРУЗИТ [параметры]
+reachable_under_load() {
+	local end pid lost=0 all=0 greet kills
+	peaks_reset
+	kills=$(journalctl -qk --no-pager -b | grep -c 'Killed process')
+	end=$((SECONDS + 30))
+	big_pieces $end 2M 0.2 >/dev/null 2>&1 &
+	pid=$!
+	while [ $SECONDS -lt $end ]; do
+		if ss -Hltn 'sport = :22' | grep -q .; then
+			# shellcheck disable=SC2016
+			greet=$(timeout 5 bash -c 'read -r x </dev/tcp/127.0.0.1/22; echo "$x"')
+		else
+			greet=$(timeout 5 echo SSH)
+		fi
+		[[ $greet == SSH* ]] || lost=$((lost + 1))
+		all=$((all + 1))
+		peaks_note
+		sleep 0.5
+	done
+	wait $pid
+	kills=$(($(journalctl -qk --no-pager -b | grep -c 'Killed process') - kills))
+	echo "$(peaks); убито процессов: $kills; без ответа SSH $lost из $all" | tee "$T/load.txt"
+	[ "$lost" = 0 ]
+}
+
+# under_load ЧТО-ГРУЗИТ: 30 секунд нагрузки, а рядом маленькие запросы и скачивания новыми соединениями.
+# Проходить обязаны все, а память служб не выше 600 МБ. С журналом края после этого разбирается вызвавший
+under_load() { # under_load ЧТО-ГРУЗИТ [параметры]
 	local pid end lost=0 all=0 load=$1
 	shift
 	edge_mark
@@ -1705,27 +1740,6 @@ reachable_under_load() { # under_load ЧТО-ГРУЗИТ [параметры]
 	wait $pid
 	echo "не прошло $lost из $all; $(peaks)" | tee "$T/load.txt"
 	[ "$lost" = 0 ] && [ "$PEAK_ALL" -le 600 ]
-}
-
-# under_load ЧТО-ГРУЗИТ: 30 секунд нагрузки, а рядом маленькие запросы и скачивания новыми соединениями.
-# Проходить обязаны все, а память служб не выше 600 МБ. С журналом края после этого разбирается вызвавший
-under_load() {
-	local pid end lost=0 all=0 mb=0 now
-	edge_mark
-	end=$((SECONDS + 30))
-	"$1" $end >/dev/null 2>&1 &
-	pid=$!
-	while [ $SECONDS -lt $end ]; do
-		tunnel_ok 10 || { lost=$((lost + 1)); echo "не прошёл маленький запрос"; }
-		down_ok 1 20 || { lost=$((lost + 1)); echo "не прошло скачивание 1 МБ"; }
-		all=$((all + 2))
-		now=$(services_mb)
-		[ "$now" -le "$mb" ] || mb=$now
-		sleep 0.5
-	done
-	wait $pid
-	echo "не прошло $lost из $all; память служб до $mb МБ" | tee "$T/load.txt"
-	[ "$lost" = 0 ] && [ "$mb" -le 600 ]
 }
 edge_since() { tail -n +$((EDGE_LINE + 1)) "$EDGE/access.log"; }
 
@@ -1788,6 +1802,17 @@ small_full() {
 	echo "маленьких кусков отправки: $small, из них сервер отказал $(edge_since | awk '$2 == 502 && $9 < 16000' | wc -l)"
 	[ "$small" -gt 2000 ] || { echo "маленьких кусков слишком мало: проверка ничего не доказала"; return 1; }
 	return $rc
+}
+
+dropped_ok() {
+	local rc n
+	n=$(wc -l <"$EDGE/dropped")
+	slow_dest_ok 40 600
+	rc=$?
+	n=$(($(wc -l <"$EDGE/dropped") - n))
+	echo "край оборвал соединений: $n"
+	[ $rc = 0 ] || return $rc
+	[ $n -ge 10 ] || { echo "слишком мало: проверка ничего не доказала"; return 1; }
 }
 
 # Скорость отправки ограничена, как у телефона: без этого по местной сети всё пришло бы сразу
