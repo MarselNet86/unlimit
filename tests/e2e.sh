@@ -1309,7 +1309,7 @@ nothing_left() { # nothing_left [каталог, который может ос�
 	local f rc=0
 	system_snapshot "$T/after"
 	comm -13 "$T/before.files" "$T/after.files" |
-		grep -vE '^/etc/cdn(/|$)|^/etc/ld\.so\.cache|^/var/lib/(systemd|ucf|misc|command-not-found|update-notifier|ubuntu-advantage|PackageKit|swcatalog|fwupd|snapd|man-db|private)(/|$)|^/etc/(rc.\.d|alternatives)/|^/usr/share/(info|man)|^/run/(needrestart|motd|reboot|apt)|^/run/ufw\.lock$|__pycache__' >"$T/new.files"
+		grep -vE '^/etc/cdn(/|$)|^/etc/ld\.so\.cache|^/var/lib/(systemd|ucf|misc|command-not-found|update-notifier|ubuntu-advantage|PackageKit|swcatalog|fwupd|snapd|man-db|private)(/|$)|^/etc/(rc.\.d|alternatives)/|^/usr/share/(info|man)|^/run/(needrestart|motd|reboot|apt)|^/run/ufw\.lock$|^/var/lib/logrotate/status$|__pycache__' >"$T/new.files"
 	while IFS= read -r f; do
 		dpkg -S "$f" >/dev/null 2>&1 && continue
 		# разметка /usr у пакетов старая (/lib вместо /usr/lib), а служебные каталоги nginx создаёт сам пакет
@@ -1406,6 +1406,11 @@ scenario_main() {
 }
 
 scenario_port443() {
+	# в готовых образах, например у GitHub, порт бывает занят чем-то своим
+	if ss -Hltnp 'sport = :443' | grep .; then
+		skip "Установка на порт 443" "он занят ещё до проверки"
+		return
+	fi
 	fresh_install || return
 	PORT=443
 	basic
@@ -2111,18 +2116,28 @@ scenario_aborted() {
 	check "После удаления файлов не осталось, кроме /etc/cdn и пакетов" nothing_left
 
 	section "Питание пропало, пока ставились пакеты"
-	apt-get -y -qq purge 'nginx*' 'libnginx-mod*' >"$T/apt.log" 2>&1
-	start_install
-	for _ in $(seq 600); do masked && break; sleep 0.1; done
-	check "Установка дошла до пакетов" masked || return
-	sleep 1
-	kill -KILL -- "-$INSTALL_PID"
-	wait "$INSTALL_PID" 2>/dev/null
-	pkill -KILL -x dpkg
+	for t in 0 0.5 1 1.5 2 3 5; do
+		apt-get -y -qq purge 'nginx*' 'libnginx-mod*' >"$T/apt.log" 2>&1
+		apt-get -y -qq --purge autoremove >>"$T/apt.log" 2>&1
+		start_install
+		for _ in $(seq 600); do masked && break; sleep 0.1; done
+		check "Установка дошла до пакетов" masked || return
+		sleep "$t"
+		kill -KILL -- "-$INSTALL_PID"
+		wait "$INSTALL_PID" 2>/dev/null
+		# у dpkg своя группа процессов
+		pkill -KILL -x 'dpkg|apt-get'
+		note "остановлено через $t с, nginx: $(dpkg-query -W -f '${db:Status-Status}' nginx 2>/dev/null || echo не установлен); не настроено пакетов: $(dpkg -l | grep -cE '^i[UFHW]')"
+		check "Обрыв через $t с после начала: повторная установка прошла" run_install CDN_HOST="$EDGE_NAME" CDN_PORT=$PORT ||
+			{ failed "Журнал установки" "$INSTALL_LOG"; return; }
+		secrets_learn
+		check "Службы работают, nginx из пакета не запущен" clean_after_loss
+		run_install -- --uninstall
+		check "После удаления маска nginx.service не осталась" not masked
+	done
 	fresh_install CDN_PORT=$PORT || return
 	basic
 	run_install -- --uninstall
-	check "После удаления маска nginx.service не осталась" not masked
 
 	section "Пакет nginx распакован, но не настроен"
 	check "Такое состояние получилось" half_unpacked || return
@@ -2145,6 +2160,7 @@ scenario_aborted() {
 	run_install -- --uninstall
 	check "Его маска осталась на месте" masked
 }
+clean_after_loss() { wait_for 20 cdn status && no_distro_nginx && ! dpkg --audit | grep .; }
 clean_nginx() {
 	if masked || [ -e /opt/cdn/.nginx-masked ]; then echo "осталась маска или её метка"; return 1; fi
 	no_distro_nginx
