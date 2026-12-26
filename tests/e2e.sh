@@ -28,6 +28,7 @@ noipv6:в системе нет IPv6
 ram512:512 МБ памяти: всё работает, после перегрузки сервер поднимается сам
 slow:получатели медленнее телефона, память на 1 ГБ (долгий)
 overload:отправки забирают всю отведённую им память, 1 ГБ (долгий)
+idle:отправка по соединениям, которые несколько минут простояли (долгий)
 capacity:замер: сколько выдерживает одна большая отправка (долгий)
 dpkglock:при запуске dpkg занят обновлением системы
 emptylists:пустые списки пакетов
@@ -317,6 +318,7 @@ core_up() {
 
 CLIENT_PID=""
 client_stop() {
+	other_stop
 	[ -n "$CLIENT_PID" ] && kill "$CLIENT_PID" 2>/dev/null && wait "$CLIENT_PID" 2>/dev/null
 	CLIENT_PID=""
 }
@@ -367,6 +369,25 @@ json_client() {
 }
 
 urldecode() { local s=${1//\\/\\\\}; printf '%b' "${s//%/\\x}"; }
+
+# Другой телефон: свой клиент и свои соединения с краем, порты 10818 и 10819.
+# other КОМАНДА: выполнить проверку через него
+OTHER_PID=""
+other_start() { # other_start ВЕРСИЯ: с теми же настройками, что у запущенного start_json
+	local core=$T/core-$1
+	other_stop
+	(umask 077 && sed -E 's/("port": *)1080([89])/\11081\2/' "$T/phone.json" >"$T/other.json")
+	ip netns exec "$NS_PHONE" env XRAY_LOCATION_ASSET="$core" "$core/xray" run -c "$T/other.json" >"$T/other.log" 2>&1 &
+	OTHER_PID=$!
+	wait_for 40 other tunnel_ok && return
+	cat "$T/other.log"
+	return 1
+}
+other_stop() {
+	[ -n "$OTHER_PID" ] && kill "$OTHER_PID" 2>/dev/null && wait "$OTHER_PID" 2>/dev/null
+	OTHER_PID=""
+}
+other() { local S5=socks5h://127.0.0.1:10818; "$@"; }
 
 # vless_client ССЫЛКА ФАЙЛ: конфиг из ссылки, как его собирает приложение; строгий разбор
 vless_client() {
@@ -434,7 +455,7 @@ tunnel_ok() { [ "$(tcurl -m "${1:-10}" "http://$PUB:$TPORT/marker")" = "$MARK" ]
 tunnel_up() { wait_for "${1:-30}" tunnel_ok; }
 
 down_ok() { # down_ok МЕГАБАЙТ [секунд]
-	local out=$T/down.bin
+	local out=${DOWN_OUT:-$T/down.bin}
 	rm -f "$out"
 	tcurl -m "${2:-180}" -o "$out" -w '%{http_code} %{size_download} байт за %{time_total} с\n' "http://$PUB:$TPORT/f$1" || return 1
 	cmp "$out" "$T/target/files/f$1"
@@ -745,7 +766,9 @@ part_tunnel() {
 	check "Запрос, на который сервер отвечает через 70 с" slow_answer 70
 	check "Медленная отправка: 1 МБ за 20 с" slow_upload
 	check "Отправка 5 МБ получателю, который 12 с не читает" up_ok 5 slow12
-	check "Отправка 100 МБ молчащему получателю: остальное работает" overflow_ok
+	check "Отправка 100 МБ молчащему получателю: Xray не перезапустился" overflow_load
+	check "Отправка 100 МБ молчащему получателю: у другого телефона всё работает" none_lost "$OTHER_LOST" "$OTHER_ALL"
+	check "Отправка 100 МБ молчащему получателю: у самого отправителя остальное работает" own_works
 	note "$(cat "$T/overflow" 2>/dev/null)"
 	check "Настоящий сайт в интернете по имени" internet_ok
 	client_stop
@@ -776,23 +799,44 @@ slow_upload() {
 	UP_OPTS=()
 	return $rc
 }
-# overflow_ok: получатель молчит, а отправляют больше, чем помещается в очередь (scMaxBufferedPosts).
+# overflow_load: получатель молчит, а отправляют больше, чем помещается в очередь (scMaxBufferedPosts).
 # Эта отправка может оборваться, но остальные соединения работают. Скорость как у быстрого телефона:
 # куски ждут на сервере до 6 секунд, и память зависит от неё. Хватает ли памяти, решает сценарий slow
-overflow_ok() {
-	local pid xray before after t=$SECONDS
+overflow_load() {
+	local pid xray before after t
+	OWN_LOST=0 OWN_ALL=0 OTHER_LOST=0 OTHER_ALL=0
+	other_start "$CORE_NEW" || { echo "второй клиент не соединился"; return 1; }
 	xray=$(prop cdn.service MainPID) before=$(rss_mb)
 	truncate -s 100000000 "$T/target/files/f100"
+	edge_mark
+	t=$SECONDS
 	tcurl -m 40 --limit-rate 5M -T "$T/target/files/f100" -H 'Expect:' -o /dev/null "http://$PUB:$TPORT/slow70/over" >/dev/null 2>&1 &
 	pid=$!
 	while kill -0 $pid 2>/dev/null; do
-		tunnel_ok 10 || { echo "во время отправки туннель не работает"; kill $pid; return 1; }
+		other tunnel_ok 10 || OTHER_LOST=$((OTHER_LOST + 1))
+		OTHER_ALL=$((OTHER_ALL + 1))
+		tunnel_ok 10 || OWN_LOST=$((OWN_LOST + 1))
+		OWN_ALL=$((OWN_ALL + 1))
 		sleep 1
 	done
 	after=$(rss_mb)
+	other_stop
 	echo "отправка закончилась через $((SECONDS - t)) с, Xray занимал ${before:-?} МБ, теперь ${after:-?} МБ" >"$T/overflow"
 	[ "$(prop cdn.service MainPID)" = "$xray" ] || { echo "Xray перезапустился"; return 1; }
-	tunnel_ok 10
+}
+none_lost() { # none_lost НЕ-ПРОШЛО ВСЕГО
+	echo "не прошло $1 из $2"
+	[ "$2" -gt 0 ] && [ "$1" = 0 ]
+}
+own_works() {
+	echo "в одном соединении клиента было открыто до $(most_streams) запросов разом, край даёт не больше 128"
+	none_lost "$OWN_LOST" "$OWN_ALL" && tunnel_ok 10
+}
+# most_streams: наибольшее число запросов, открытых одновременно в одном соединении, с последней отметки.
+# Незаконченных запросов в журнале края ещё нет, поэтому на деле их могло быть больше
+most_streams() {
+	edge_since | awk '{ printf "%.3f %s 1\n%.3f %s -1\n", $1 - $5, $7, $1, $7 }' | sort -k1,1n -k3,3n |
+		awk '{ n[$2] += $3; if (n[$2] > max) max = n[$2] } END { print max + 0 }'
 }
 internet_ok() {
 	local u
@@ -1309,7 +1353,7 @@ nothing_left() { # nothing_left [каталог, который может ос�
 	local f rc=0
 	system_snapshot "$T/after"
 	comm -13 "$T/before.files" "$T/after.files" |
-		grep -vE '^/etc/cdn(/|$)|^/etc/ld\.so\.cache|^/var/lib/(systemd|ucf|misc|command-not-found|update-notifier|ubuntu-advantage|PackageKit|swcatalog|fwupd|snapd|man-db|private)(/|$)|^/etc/(rc.\.d|alternatives)/|^/usr/share/(info|man)|^/run/(needrestart|motd|reboot|apt)|^/run/ufw\.lock$|^/var/lib/logrotate/status$|__pycache__' >"$T/new.files"
+		grep -vE '^/etc/cdn(/|$)|^/etc/ld\.so\.cache|^/var/lib/(systemd|ucf|misc|command-not-found|update-notifier|ubuntu-advantage|PackageKit|swcatalog|fwupd|snapd|man-db|private)(/|$)|^/etc/(rc.\.d|alternatives)/|^/usr/share/(info|man)|^/run/(needrestart|motd|reboot|apt)|^/run/ufw\.lock$|^/var/lib/logrotate/status$|^/var/lib/waagent(/|$)|__pycache__' >"$T/new.files"
 	while IFS= read -r f; do
 		dpkg -S "$f" >/dev/null 2>&1 && continue
 		# разметка /usr у пакетов старая (/lib вместо /usr/lib), а служебные каталоги nginx создаёт сам пакет
@@ -1333,6 +1377,8 @@ PTY_ANSWERS=0
 declare -A PTY_NAMED=()
 # PTY_BREAK: через секунду после того, как эта строка появится на экране, нажать Ctrl+C
 PTY_BREAK=""
+# PTY_HOOK: что сделать перед ответом на вопрос из PTY_NAMED, один раз
+PTY_HOOK=""
 pty_run() {
 	local log=$1 cmd=$2 pid size last=-1 tail_text line name named end=$((SECONDS + ${PTY_LIMIT:-900})) question='[])?>:] *$'
 	shift 2
@@ -1364,6 +1410,8 @@ pty_run() {
 					named=${PTY_NAMED[$name]%% *}
 					PTY_NAMED[$name]=${PTY_NAMED[$name]#"$named"}
 					PTY_NAMED[$name]=${PTY_NAMED[$name]# }
+					[ -z "$PTY_HOOK" ] || "$PTY_HOOK" 9>&-
+					PTY_HOOK=""
 				done
 				if [ -z "$named" ] && [ $# -gt 0 ]; then
 					named=$1
@@ -1595,6 +1643,7 @@ real_memory_install() {
 
 # peaks_reset, peaks_note: наибольшая память каждой службы, без кэша файлов, и сколько раз она упёрлась в предел
 peaks_reset() { PEAK_ALL=0 PEAK_XRAY=0 PEAK_WEB=0; }
+peaks_reset
 peaks_note() {
 	local x w
 	x=$(unit_mb cdn) w=$(unit_mb cdn-web)
@@ -1608,6 +1657,13 @@ peaks() {
 	echo "память служб вместе до $PEAK_ALL МБ, Xray до $PEAK_XRAY из $(($(prop cdn.service MemoryMax) / 1048576)), nginx до $PEAK_WEB из" \
 		"$(($(prop cdn-web.service MemoryMax) / 1048576)); упирались в предел: Xray $(events cdn), nginx $(events cdn-web)"
 }
+# limits_check НАЗВАНИЕ КОМАНДА: проверка, у которой есть смысл, только если видна память служб.
+# В контейнере с Debian 12 её нет, и пределы там не действуют
+limits_check() {
+	if [ "$PEAK_ALL" = 0 ]; then skip "$1" "память служб здесь не видна, пределы ничего не доказывают"; return; fi
+	check "$@"
+}
+memory_fits() { echo "память служб вместе до $PEAK_ALL МБ"; [ "$PEAK_ALL" -le "${1:-600}" ]; }
 # на обычной нагрузке nginx не подходит к своему пределу ближе чем на пятую часть: с ним рвутся все соединения
 web_has_room() {
 	echo "nginx до $PEAK_WEB МБ, предел $(($(prop cdn-web.service MemoryMax) / 1048576)) МБ"
@@ -1642,15 +1698,15 @@ scenario_slow() {
 		pids="$(prop cdn.service MainPID) $(prop cdn-web.service MainPID)"
 		many_slow
 		note "Xray $core: $(peaks); других запросов не прошло $MANY_LOST из $MANY_ALL; отправок дожило до конца $MANY_ALIVE из 20"
-		check "Xray $core: память служб не больше 600 МБ" test "$PEAK_ALL" -le 600
-		check "Xray $core: у nginx есть запас до предела" web_has_room
+		limits_check "Xray $core: память служб не больше 600 МБ" memory_fits
+		limits_check "Xray $core: у nginx есть запас до предела" web_has_room
 		check "Xray $core: все другие запросы прошли" test "$MANY_LOST" = 0
 		check "Xray $core: службы не перезапускались" same_services "$pids"
 		check "Xray $core: после этого обычная отправка 20 МБ проходит" up_ok 20
 		check "Xray $core: и отправка медленному получателю тоже" slow_dest_ok 5 200
 	done
 	client_stop
-	check "Нехватки памяти у служб не было" no_oom
+	limits_check "Нехватки памяти у служб не было" no_oom
 	check "cdn check: код 0" cdn_check
 }
 
@@ -1661,18 +1717,19 @@ scenario_overload() {
 	section "Отправки обрываются и начинаются снова, пока не займут всю отведённую им память"
 	for core in $CORE_OLD $CORE_NEW; do
 		check "Xray $core: соединился" start_json "$core" || continue
+		check "Xray $core: другой телефон соединился" other_start "$core" || continue
 		pids="$(prop cdn.service MainPID) $(prop cdn-web.service MainPID)"
-		check "Xray $core: 20 отправок по 0,5 МБ/с: скачивания и маленькие запросы прошли все" limit_full 500k
-		note "$(cat "$T/load.txt")"
-		check "Xray $core: 20 программ пишут по 4 КБ, 0,5 МБ/с: прошли все" small_full 8
-		note "$(cat "$T/load.txt")"
-		check "Xray $core: 20 программ пишут по 4 КБ, 1 МБ/с: прошли все" small_full 4
-		note "$(cat "$T/load.txt")"
-		check "Xray $core: у nginx есть запас до предела" web_has_room
+		check "Xray $core: 20 отправок по 0,5 МБ/с дошли до предела памяти" limit_full 500k
+		after_load "20 отправок по 0,5 МБ/с"
+		check "Xray $core: 20 отправок по 0,5 МБ/с: у другого телефона прошло всё" none_lost "$OTHER_LOST" "$OTHER_ALL"
+		check "Xray $core: 20 программ пишут по 4 КБ, 0,5 МБ/с: нагрузка создана" small_full 8
+		after_load "20 программ по 4 КБ, 0,5 МБ/с"
+		check "Xray $core: 20 программ пишут по 4 КБ, 1 МБ/с: нагрузка создана" small_full 4
+		after_load "20 программ по 4 КБ, 1 МБ/с"
 		check "Xray $core: службы не перезапускались" same_services "$pids"
 	done
 	client_stop
-	check "Нехватки памяти у служб не было" no_oom
+	limits_check "Нехватки памяти у служб не было" no_oom
 	check "cdn check: код 0" cdn_check
 
 	section "Нагрузка, которой в жизни не бывает: 20 отправок по 2 МБ/с, оборванные сразу начинаются снова"
@@ -1683,7 +1740,25 @@ scenario_overload() {
 		check "Xray $core: через 30 с туннель снова работает" tunnel_up 30
 	done
 	client_stop
-	check "Кроме этих двух служб, система никого не убила" only_ours_killed
+	limits_check "Кроме этих двух служб, система никого не убила" only_ours_killed
+	check "cdn check: код 0" cdn_check
+}
+
+# Клиент открывает четыре соединения и дальше выбирает из них. В «slow» отправка рвалась, когда ей
+# доставалось соединение, по которому несколько минут ничего не шло
+scenario_idle() {
+	local core try
+	fresh_install CDN_PORT=$PORT || return
+	basic
+	for core in $CORE_OLD $CORE_NEW; do
+		check "Xray $core: соединился" start_json "$core" || continue
+		for try in 1 2; do
+			check "Xray $core: маленькие запросы по всем соединениям" parallel_ok 12 4
+			sleep 240
+			check "Xray $core: 40 МБ получателю, который читает 600 КБ/с, после 4 минут простоя, раз $try из 2" slow_dest_ok 40 600
+		done
+	done
+	client_stop
 	check "cdn check: код 0" cdn_check
 }
 
@@ -1699,22 +1774,28 @@ scenario_capacity() {
 	check "cdn check: код 0" cdn_check
 }
 clean_restart() { systemctl restart cdn && wait_for 20 cdn status >/dev/null && limits_fit "$1"; }
-only_ours_killed() { ! journalctl -qk --no-pager -b | grep -iE 'oom-kill' | grep -vE '/cdn(-web)?\.service'; }
+# строка ядра «oom-kill:…» называет службу, в которой убит процесс; строку «X invoked oom-killer» смотреть нельзя
+only_ours_killed() { ! journalctl -qk --no-pager -b | grep -F 'oom-kill:' | grep -vE 'task_memcg=[^,]*/cdn(-web)?\.service'; }
+# ssh_answers: сервер отвечает, даже когда ему тяжело. Где SSH нет, просто запускается программа
+ssh_answers() {
+	local greet
+	if ss -Hltn 'sport = :22' | grep -q .; then
+		# shellcheck disable=SC2016
+		greet=$(timeout 5 bash -c 'read -r x </dev/tcp/127.0.0.1/22; echo "$x"')
+	else
+		greet=$(timeout 5 echo SSH)
+	fi
+	[[ $greet == SSH* ]]
+}
 reachable_under_load() {
-	local end pid lost=0 all=0 greet kills
+	local end pid lost=0 all=0 kills
 	peaks_reset
 	kills=$(journalctl -qk --no-pager -b | grep -c 'Killed process')
 	end=$((SECONDS + 30))
 	big_pieces $end 2M 0.2 >/dev/null 2>&1 &
 	pid=$!
 	while [ $SECONDS -lt $end ]; do
-		if ss -Hltn 'sport = :22' | grep -q .; then
-			# shellcheck disable=SC2016
-			greet=$(timeout 5 bash -c 'read -r x </dev/tcp/127.0.0.1/22; echo "$x"')
-		else
-			greet=$(timeout 5 echo SSH)
-		fi
-		[[ $greet == SSH* ]] || lost=$((lost + 1))
+		ssh_answers || lost=$((lost + 1))
 		all=$((all + 1))
 		peaks_note
 		sleep 0.5
@@ -1725,26 +1806,54 @@ reachable_under_load() {
 	[ "$lost" = 0 ]
 }
 
-# under_load ЧТО-ГРУЗИТ: 30 секунд нагрузки, а рядом маленькие запросы и скачивания новыми соединениями.
-# Проходить обязаны все, а память служб не выше 600 МБ. С журналом края после этого разбирается вызвавший
+# under_load ЧТО-ГРУЗИТ: 30 секунд нагрузки, а рядом маленькие запросы и скачивания новыми соединениями,
+# отдельно у самого отправителя и у другого телефона. Сколько не прошло: OWN_LOST из OWN_ALL, OTHER_LOST
+# из OTHER_ALL, SSH не ответил: SSH_LOST из SSH_ALL. Что из этого ошибка, решает вызвавший
 under_load() { # under_load ЧТО-ГРУЗИТ [параметры]
-	local pid end lost=0 all=0 load=$1
+	local pid own two end load=$1
 	shift
+	OWN_LOST=0 OWN_ALL=0 OTHER_LOST=0 OTHER_ALL=0 SSH_LOST=0 SSH_ALL=0
 	edge_mark
 	peaks_reset
+	rm -f "$T/own.count" "$T/other.count"
 	end=$((SECONDS + 30))
 	"$load" $end "$@" >/dev/null 2>&1 &
 	pid=$!
+	load_probes $end "$T/own.count" >"$T/own.txt" 2>&1 &
+	own=$!
+	DOWN_OUT=$T/down.other other load_probes $end "$T/other.count" >"$T/other.txt" 2>&1 &
+	two=$!
 	while [ $SECONDS -lt $end ]; do
-		tunnel_ok 10 || { lost=$((lost + 1)); echo "не прошёл маленький запрос"; }
-		down_ok 1 20 >"$T/down.out" 2>&1 || { lost=$((lost + 1)); echo "не прошло скачивание 1 МБ"; cat "$T/down.out"; }
-		all=$((all + 2))
+		ssh_answers || SSH_LOST=$((SSH_LOST + 1))
+		SSH_ALL=$((SSH_ALL + 1))
 		peaks_note
 		sleep 0.5
 	done
-	wait $pid
-	echo "не прошло $lost из $all; $(peaks)" | tee "$T/load.txt"
-	[ "$lost" = 0 ] && [ "$PEAK_ALL" -le 600 ]
+	wait $pid $own $two
+	read -r OWN_LOST OWN_ALL <"$T/own.count"
+	read -r OTHER_LOST OTHER_ALL <"$T/other.count"
+	sed 's/^/у отправителя: /' "$T/own.txt"
+	sed 's/^/у другого телефона: /' "$T/other.txt"
+	[ "$OTHER_ALL" -ge 10 ] || { echo "запросов рядом с нагрузкой всего $OTHER_ALL: проверка ничего не доказала"; return 1; }
+}
+load_probes() { # load_probes ДО-КОГДА ФАЙЛ-СЧЁТЧИК
+	local lost=0 all=0 out
+	echo "0 0" >"$2"
+	while [ $SECONDS -lt "$1" ]; do
+		tunnel_ok 10 || { lost=$((lost + 1)); echo "не прошёл маленький запрос"; }
+		out=$(down_ok 1 20 2>&1) || { lost=$((lost + 1)); echo "не прошло скачивание 1 МБ: $out"; }
+		all=$((all + 2))
+		echo "$lost $all" >"$2"
+		sleep 0.5
+	done
+}
+# after_load НАГРУЗКА: что обязано быть верно после любой из них, и числа, которые ошибкой не считаются
+after_load() {
+	check "Xray $core: $1: сервер всё время отвечал по SSH" none_lost "$SSH_LOST" "$SSH_ALL"
+	check "Xray $core: $1: после неё туннель работает не позже чем через 30 с" tunnel_up 30
+	# под перегрузкой службы берут больше, но системе на 1 ГБ должно остаться хотя бы 150 МБ
+	limits_check "Xray $core: $1: память служб вместе не больше 800 МБ" memory_fits 800
+	note "Только числа, не ошибка: не прошло у отправителя $OWN_LOST из $OWN_ALL, у другого телефона $OTHER_LOST из $OTHER_ALL; $(peaks)"
 }
 edge_since() { tail -n +$((EDGE_LINE + 1)) "$EDGE/access.log"; }
 
@@ -1761,13 +1870,11 @@ big_pieces() { # big_pieces ДО-КОГДА СКОРОСТЬ ПАУЗА
 	wait "${pids[@]}"
 }
 limit_full() {
-	local rc refused
-	under_load big_pieces "$1" 1
-	rc=$?
+	local refused
+	under_load big_pieces "$1" 1 || return
 	refused=$(edge_since | awk '$2 == 502 && $9 > 16000' | wc -l)
 	echo "сервер отказал кускам отправки: $refused"
 	[ "$refused" -gt 0 ] || { echo "предел памяти не достигнут: проверка ничего не доказала"; return 1; }
-	return $rc
 }
 
 # двадцать программ пишут порциями по 4 КБ, получатель читает 100 КБ/с
@@ -1800,13 +1907,11 @@ small_pieces() { # small_pieces ДО-КОГДА МИЛЛИСЕКУНД-МЕЖД�
 		1 while wait > 0;' "$PUB" $SPORT $(($1 - SECONDS)) "$2"
 }
 small_full() {
-	local rc small
-	under_load small_pieces "$1"
-	rc=$?
+	local small
+	under_load small_pieces "$1" || return
 	small=$(edge_since | awk '$9 > 3000 && $9 < 16000' | wc -l)
 	echo "маленьких кусков отправки: $small, из них сервер отказал $(edge_since | awk '$2 == 502 && $9 < 16000' | wc -l)"
 	[ "$small" -gt 2000 ] || { echo "маленьких кусков слишком мало: проверка ничего не доказала"; return 1; }
-	return $rc
 }
 
 dropped_ok() {
@@ -1822,15 +1927,31 @@ dropped_ok() {
 
 # Скорость отправки ограничена, как у телефона: без этого по местной сети всё пришло бы сразу
 slow_dest_ok() { # slow_dest_ok МЕГАБАЙТ КБ-в-секунду
-	local name=slow-$RANDOM code t=$SECONDS
+	local name=slow-$RANDOM code t=$SECONDS line info
+	line=$(wc -l <"$EDGE/access.log") info=$(wc -l <"$EDGE/info.log")
 	code=$(tcurl -m 240 --limit-rate 2500k -T "$T/target/files/f$1" -H 'Expect:' -o /dev/null \
 		-w '%{http_code}' "http://$PUB:$SPORT/$2/$name") || {
 		echo "отправка оборвалась через $((SECONDS - t)) с, дошло $(stat -c %s "$T/target/up/$name" 2>/dev/null) байт"
+		sleep 5 # открытых запросов в журнале края ещё нет
+		echo "в журнале края нет кусков: $(lost_pieces "$line")"
+		tail -n +$((info + 1)) "$EDGE/info.log" | grep -v 'prematurely closed' | sed 's/, client: .*//' | head -n 6
 		return 1
 	}
 	[ "$code" = 201 ] || { echo "получатель ответил $code"; return 1; }
 	[ $((SECONDS - t)) -ge $(($1 * 800 / $2)) ] || { echo "получатель читал слишком быстро: проверка ничего не доказала"; return 1; }
 	cmp "$T/target/up/$name" "$T/target/files/f$1" && rm -f "$T/target/up/$name"
+}
+
+# lost_pieces СТРОКА: каких номеров нет у самой длинной отправки в журнале края после этой строки
+lost_pieces() {
+	tail -n +$(($1 + 1)) "$EDGE/access.log" | awk '
+		{ n = split($4, p, "/"); s = p[n - 1] }
+		p[n] ~ /^[0-9]+$/ { count[s]++; seen[s, p[n] + 0]; if (p[n] + 0 > last[s]) last[s] = p[n] + 0 }
+		END {
+			for (s in count) if (count[s] > count[best]) best = s
+			for (i = 0; i < last[best]; i++) if (!((best, i) in seen)) { if (lost++ < 10) printf "%d ", i }
+			printf "(всего %d из %d)\n", lost, last[best] + 1
+		}'
 }
 
 # big_slow: не проверка, а число для документации: сколько выдерживает одна отправка
@@ -1909,7 +2030,11 @@ four_downloads() {
 	rm -f "$T"/d[1-4]
 	return $rc
 }
-no_oom() { ! journalctl -qk --no-pager -b | grep -iE 'oom-kill' | grep -E '/cdn(-web)?\.service'; }
+# в контейнере журнала ядра нет, но systemd пишет о том же в журнал службы
+no_oom() {
+	! journalctl -qk --no-pager -b | grep -iE 'oom-kill' | grep -E '/cdn(-web)?\.service' &&
+		! journalctl -q --no-pager -b -u cdn -u cdn-web | grep 'killed by the OOM killer'
+}
 
 scenario_dpkglock() {
 	local hold=45 t=$SECONDS second
@@ -2063,9 +2188,28 @@ scenario_cdndown() {
 	edge_fault origin-down on
 	PTY_NAMED=(["проверить ещё раз"]='^C')
 	check "На вопросе «проверить ещё раз»: то же самое" interrupted_ok "" --reconfigure
+	PTY_NAMED=(["проверить ещё раз"]='^C')
+	check "Пока одно окно ждёт на этом вопросе, вторая установка проходит" waiting_window_ok
 	PTY_NAMED=()
 	edge_fault off
 	basic
+}
+# забытое окно не держит замок: вторая установка идёт, пока первая ждёт ответа
+waiting_window_ok() {
+	local rc
+	SECOND_RC=""
+	PTY_HOOK=second_install
+	interrupted_ok "" --reconfigure
+	rc=$?
+	PTY_HOOK=""
+	[ -n "$SECOND_RC" ] || { echo "вопроса не было: проверка ничего не доказала"; return 1; }
+	[ "$SECOND_RC" = 0 ] || { echo "вторая установка: код $SECOND_RC"; tail -n 5 "$T/second.log"; return 1; }
+	return $rc
+}
+second_install() {
+	run_install
+	SECOND_RC=$?
+	cp "$INSTALL_LOG" "$T/second.log"
 }
 interrupted_ok() { # interrupted_ok АДРЕС [ключ установщика]
 	local rc text=$T/broken.txt

@@ -242,6 +242,8 @@ worker_processes 1;
 worker_rlimit_nofile 65535;
 pid $EDGE/nginx.pid;
 error_log $EDGE/error.log warn;
+# здесь видно, кто закрыл соединение: телефон или край
+error_log $EDGE/info.log info;
 events { worker_connections 30000; }
 http {
 	# 1: запрос ушёл серверу повторно
