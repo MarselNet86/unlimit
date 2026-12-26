@@ -57,7 +57,7 @@ unmask_nginx() {
 	[ -e "$MASK_OURS" ] || return 0
 	# пакет распакован, но не настроен: настраиваем, пока служба закрыта, иначе она запустится потом сама
 	nginx_is installed not-installed config-files ||
-		DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a >/dev/null 2>&1 </dev/null || true
+		DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a >/dev/null 2>&1 </dev/null 9<&- || true
 	rm -f "$NGINX_MASK" "$MASK_OURS"
 	systemctl daemon-reload
 }
@@ -130,7 +130,7 @@ apt() {
 	local i
 	for i in {1..120}; do
 		if DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
-			apt-get -y -q --no-remove -o DPkg::Lock::Timeout=10 "$@" >"$WORK/apt.log" 2>&1 </dev/null; then
+			apt-get -y -q --no-remove -o DPkg::Lock::Timeout=10 "$@" >"$WORK/apt.log" 2>&1 </dev/null 9<&-; then
 			return 0
 		fi
 		grep -q 'Could not get lock\|Unable to lock\|Unable to acquire' "$WORK/apt.log" || return 1
@@ -158,7 +158,7 @@ install_packages() {
 	fi
 	if ! apt install "${need[@]}"; then
 		# пустые списки пакетов или прерванная установка в прошлый раз
-		dpkg --configure -a >/dev/null 2>&1 </dev/null || true
+		dpkg --configure -a >/dev/null 2>&1 </dev/null 9<&- || true
 		apt update || true
 		apt --fix-broken install || true # после обрыва apt не ставит ничего, пока не доставит начатое
 		if ! apt install "${need[@]}"; then
@@ -475,7 +475,8 @@ main() {
 		*) usage; exit 2 ;;
 	esac
 	[ "$(id -u)" = 0 ] || die "Нужны права root: выполните sudo -i и повторите команду установки"
-	# замок на папку, а не на файл: после него ничего не остаётся
+	# замок на папку, а не на файл: после него ничего не остаётся. Программам он не передаётся (9<&-):
+	# если установку убили, доживающий apt не должен мешать следующей
 	exec 9<"$UNITS"
 	flock -n 9 || die "Установка или удаление cdn уже идёт, например в прошлом окне SSH. Подождите минуту и повторите"
 	if [ "$mode" = --uninstall ]; then
@@ -535,6 +536,7 @@ main() {
 	sync # чтобы установка пережила внезапное отключение питания
 	restart_server
 	STARTED=1
+	exec 9<&- # дальше только проверка: забытое окно с вопросом не должно мешать новой установке
 	check_all
 	if [ -n "$old_sub" ] && [ "$old_sub" != "$(cksum <"$SUB_DIR/config.json")" ]; then
 		if [ "$CDN_HOST" = "$old_host" ]; then
