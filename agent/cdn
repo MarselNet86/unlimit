@@ -511,7 +511,7 @@ http {
 			add_header profile-title "$CDN_HOST" always;
 			add_header profile-update-interval 12 always;
 		}
-		# каждый раз новый ответ: по нему cdn check видит, что CDN дошёл сюда и ничего не кэширует
+		# каждый раз новый ответ: по нему cdn check видит, что CDN дошёл сюда и ничего не кеширует
 		location = $CDN_SUB/$CDN_TOKEN/now {
 			default_type text/plain;
 			return 200 "\$request_id\n";
@@ -720,16 +720,21 @@ render_sub() {
 
 # --- проверка --------------------------------------------------------------------
 
-origin_url() {
-	local ip port=":$CDN_PORT"
+server_ip() {
+	local ip
 	ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }')
 	case "$ip" in
 		# за NAT сервер не знает своего внешнего адреса
 		'' | 10.* | 127.* | 192.168.* | 172.1[6-9].* | 172.2?.* | 172.3[01].* | 100.6[4-9].* | 100.[7-9]?.* | 100.1[01]?.* | 100.12[0-7].*)
 			ip="<IP этого сервера>" ;;
 	esac
+	printf '%s' "$ip"
+}
+# источником CDN служит домен, а не IP
+origin_url() {
+	local port=":$CDN_PORT"
 	[ "$port" != :443 ] || port=""
-	printf 'https://%s%s' "$ip" "$port"
+	printf 'https://ваш-домен%s' "$port"
 }
 
 active() { systemctl is-active --quiet "$1"; }
@@ -792,7 +797,7 @@ check_edge() {
 		again=$(edge_get "$TMP/b" "$CDN_SUB/$CDN_TOKEN/now") || true
 		[ "$again" = 200 ] && cmp -s "$TMP/a" "$TMP/b" || return 0
 		bad "CDN отдаёт сохранённые ответы вместо свежих"
-		say "Выключите кэширование в панели CDN: с ним туннель не работает." >&2
+		say "Выберите в панели CDN тип кеширования «Как у источника» или выключите кеширование." >&2
 		return 1
 	fi
 	case "$rc:$code" in
@@ -817,7 +822,7 @@ check_edge() {
 			;;
 		*:50? | *:52?)
 			bad "CDN не может подключиться к этому серверу (код $code)"
-			say "Источник в панели CDN: $(origin_url)" >&2
+			say "Источник в панели CDN: $(origin_url), A-запись домена: $(server_ip)" >&2
 			say "Порт $CDN_PORT должен быть открыт и в фаерволе у хостинга, и на самом сервере (ufw, iptables)." >&2
 			;;
 		*:403)
@@ -826,8 +831,8 @@ check_edge() {
 			;;
 		*)
 			bad "CDN отвечает, но не от этого сервера (код $code)"
-			say "Источник в панели CDN: $(origin_url)" >&2
-			say "Кэширование и правила перезаписи адресов там должны быть выключены." >&2
+			say "Источник в панели CDN: $(origin_url), A-запись домена: $(server_ip)" >&2
+			say "Тип кеширования там «Как у источника», правила перезаписи адресов выключены." >&2
 			;;
 	esac
 	return 2
@@ -841,7 +846,7 @@ check_sub() {
 		return 0
 	fi
 	bad "Подписка через CDN приходит с ошибкой (код $code)"
-	say "Выключите в панели CDN кэширование, сжатие и оптимизацию файлов." >&2
+	say "Выключите в панели CDN сжатие и оптимизацию файлов. Тип кеширования: «Как у источника»." >&2
 	return 1
 }
 
@@ -920,9 +925,9 @@ how_to_connect() {
 cmd_link() {
 	case "${1:-}" in
 		--vless) vless_link; return ;;
-		'') top "cdn · подключение" ;;
+		'') top "unlimit / подключение" ;;
 		--new)
-			top "cdn · новая ссылка"
+			top "unlimit / новая ссылка"
 			new_secrets || die "Xray не создал ключи, ссылка осталась прежней"
 			write_conf
 			restart_server
@@ -945,12 +950,12 @@ cmd_set() {
 	case "${1:-}" in
 		'')
 			have_tty || die "Без терминала укажите значения сразу: cdn set xmux.maxConcurrency=8-16"
-			top "cdn · настройки XHTTP"
+			top "unlimit / настройки XHTTP"
 			say "Enter оставляет значение в скобках."
 			ask_tunables ""
 			gap
 			;;
-		--default) set_defaults; top "cdn · настройки XHTTP" ;;
+		--default) set_defaults; top "unlimit / настройки XHTTP" ;;
 		*)
 			for r in "$@"; do
 				name=${r%%=*}
@@ -967,7 +972,7 @@ cmd_set() {
 				! find_tunable "$name" || given+=("$T_VAR")
 			done
 			settle_limits "${given[@]}" || die "$WHY. Ничего не изменено."
-			top "cdn · настройки XHTTP"
+			top "unlimit / настройки XHTTP"
 			;;
 	esac
 	for name in "${names[@]}"; do
@@ -1006,7 +1011,7 @@ cmd_status() {
 		row "$r"
 		[ "${!T_VAR}" = "$T_DEF" ] || changed+="$T_NAME=${!T_VAR} (по умолчанию $T_DEF)"$'\n'
 	done
-	top "cdn · состояние"
+	top "unlimit / состояние"
 	say "$(pad "Xray" 14)$x${ver:+, версия $ver}$mem"
 	say "$(pad "nginx" 14)$w, порт $CDN_PORT"
 	say "$(pad "Адрес CDN" 14)$CDN_HOST"
@@ -1048,11 +1053,11 @@ main() {
 		set) load_conf; shift; cmd_set "$@" ;;
 		check)
 			load_conf
-			top "cdn · проверка"
+			top "unlimit / проверка"
 			if run_checks; then bottom "Всё работает"; echo; else bottom "Проверка не пройдена"; echo; exit 1; fi
 			;;
-		'' | help | -h | --help) top "cdn · команды"; commands; bottom "Подробнее: $REPO_URL"; echo ;;
-		*) top "cdn · нет команды «$1»"; commands; bottom "Выберите одну из этих"; echo; exit 2 ;;
+		'' | help | -h | --help) top "unlimit / команды"; commands; bottom "Подробнее: $REPO_URL"; echo ;;
+		*) top "unlimit / нет команды «$1»"; commands; bottom "Выберите одну из этих"; echo; exit 2 ;;
 	esac
 }
 

@@ -1039,7 +1039,7 @@ part_check_explains() {
 	check "Сервер не отвечает краю: код не 0" explains 'CDN'
 	edge_fault off
 	edge_fault cache on
-	check "Включено кэширование: код не 0, сказано про кэш" explains '[Кк]эш'
+	check "Включено кеширование: код не 0, сказано про кеш" explains '[Кк]еш'
 	edge_fault off
 	edge_fault latency 700
 	check "Задержка 0,7 с на каждый запрос: cdn check проходит" cdn_check

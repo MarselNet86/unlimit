@@ -121,7 +121,7 @@ check_port() {
 		say "Выберите для cdn другой порт, например $other:" >&2
 	fi
 	say "  $(again "CDN_PORT=$other")" >&2
-	say "и укажите его в панели CDN: источник https://<IP этого сервера>:$other" >&2
+	say "и укажите его в панели CDN: источник https://ваш-домен:$other" >&2
 	exit 1
 }
 
@@ -277,12 +277,11 @@ apply_env() {
 given() { [[ " ${GIVEN[*]%%=*} " == *" $1 "* ]]; }
 
 ask_host() {
-	say "В панели CDN у ресурса должно быть указано:"
-	say "  источник:     $(origin_url)"
-	say "  кэширование:  выключено"
+	say "Нужен домен с A-записью на этот сервер: $(server_ip)"
+	say "Источник в панели CDN: $(origin_url)"
 	if ! given CDN_HOST; then
 		have_tty || die "Не указан адрес CDN. Без терминала: $(again "CDN_HOST=top123.mwscdn.ru")"
-		say "Скопируйте оттуда адрес ресурса, например top123.mwscdn.ru"
+		say "Скопируйте из панели адрес ресурса, например top123.mwscdn.ru"
 		until input "Адрес${CDN_HOST:+ [$CDN_HOST]}: " && assign CDN_HOST "${REPLY:-$CDN_HOST}"; do
 			bad "$WHY"
 		done
@@ -439,7 +438,7 @@ check_all() {
 }
 
 uninstall() {
-	top "unlimit · удаление"
+	top "unlimit / удаление"
 	systemctl disable --now cdn cdn-web >/dev/null 2>&1 || true
 	rm -f "$UNITS/cdn.service" "$UNITS/cdn-web.service" "$BIN"
 	systemctl daemon-reload
@@ -488,7 +487,7 @@ main() {
 	step() { n=$((n + 1)); [ "$n" = 1 ] || printf '  │\n'; printf '  ├ %s/%s %s\n' "$n" "$steps" "$1"; }
 
 	[ ! -e /etc/cdn/cdn.env ] || [ "$mode" = --reconfigure ] || { fresh=0; steps=2; }
-	if [ "$fresh" = 1 ]; then top "unlimit · установка"; else top "unlimit · обновление"; fi
+	if [ "$fresh" = 1 ]; then top "unlimit / установка"; else top "unlimit / обновление"; fi
 	# shellcheck disable=SC2064
 	trap "on_exit $mode" EXIT
 	trap 'echo; exit 130' INT
