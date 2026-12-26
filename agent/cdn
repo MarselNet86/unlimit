@@ -18,7 +18,7 @@
 set -uo pipefail
 export LC_ALL=C.UTF-8
 
-REPO_URL=https://github.com/MarselNet86/cdn
+REPO_URL=https://github.com/MarselNet86/unlimit
 CONF_DIR=/etc/cdn
 CONF=$CONF_DIR/cdn.env
 XRAY=/opt/cdn/xray

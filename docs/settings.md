@@ -1,4 +1,4 @@
-# cdn: управление и настройки
+# unlimit: управление и настройки
 
 Как поставить и подключить — в [README](../README.md). Здесь остальное: подробности установки и ссылки, команды, настройки, замеры и безопасность.
 
@@ -7,12 +7,12 @@
 Кроме команды из README, можно ставить из клона репозитория:
 
 ```bash
-git clone https://github.com/MarselNet86/cdn.git && cd cdn
+git clone https://github.com/MarselNet86/unlimit.git && cd unlimit
 bash install/install.sh
 ```
 
 Установщик спрашивает только адрес CDN и настройки. Остальное он делает сам:
-1. ставит nginx и нужные пакеты. Если nginx на сервере уже был, его сайты и настройки не меняются: cdn запускает свой отдельный nginx;
+1. ставит nginx и нужные пакеты. Если nginx на сервере уже был, его сайты и настройки не меняются: unlimit запускает свой отдельный nginx;
 2. скачивает официальный Xray с GitHub и сверяет контрольную сумму;
 3. создаёт ключи, случайные пути и сертификат сервера;
 4. открывает порт в `ufw`, если он включён;
@@ -32,9 +32,9 @@ bash install/install.sh
 Обновить, спросить всё заново или удалить — та же команда установки:
 
 ```bash
-bash <(curl -fsSL https://github.com/MarselNet86/cdn/releases/latest/download/install.sh)                 # обновить; настройки и ссылка сохраняются
-bash <(curl -fsSL https://github.com/MarselNet86/cdn/releases/latest/download/install.sh) --reconfigure   # ввести адрес и настройки заново
-bash <(curl -fsSL https://github.com/MarselNet86/cdn/releases/latest/download/install.sh) --uninstall     # удалить; настройки и ключи остаются в /etc/cdn
+bash <(curl -fsSL https://github.com/MarselNet86/unlimit/releases/latest/download/install.sh)                 # обновить; настройки и ссылка сохраняются
+bash <(curl -fsSL https://github.com/MarselNet86/unlimit/releases/latest/download/install.sh) --reconfigure   # ввести адрес и настройки заново
+bash <(curl -fsSL https://github.com/MarselNet86/unlimit/releases/latest/download/install.sh) --uninstall     # удалить; настройки и ключи остаются в /etc/cdn
 ```
 
 ## Ссылка подробно
@@ -85,7 +85,7 @@ systemctl restart cdn             # перезапуск, телефоны пе�
 
 26.12.2026, через настоящий ресурс CDN МТС. Сервер: 1 ядро, 2 ГБ, Ubuntu 24.04. Клиент: компьютер на домашнем интернете в России. Через мобильную сеть цифры будут другими.
 
-| Что | Обычный Xray за CDN | cdn |
+| Что | Обычный Xray за CDN | unlimit |
 |---|---|---|
 | Новый запрос, пока идёт скачивание | 0,76 с | 0,28–0,48 с |
 | Страница из 25 запросов | 0,68 с | 0,55–0,57 с |

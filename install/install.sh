@@ -16,7 +16,7 @@ export LC_ALL=C.UTF-8
 # после su без дефиса в Debian в PATH нет /usr/sbin, и dpkg не работает
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-REPO=${CDN_REPO:-MarselNet86/cdn}
+REPO=${CDN_REPO:-MarselNet86/unlimit}
 RELEASE=${CDN_RELEASE:-latest}
 XRAY_VERSION=v26.12.22
 SHA256_amd64=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
@@ -439,7 +439,7 @@ check_all() {
 }
 
 uninstall() {
-	top "cdn · удаление"
+	top "unlimit · удаление"
 	systemctl disable --now cdn cdn-web >/dev/null 2>&1 || true
 	rm -f "$UNITS/cdn.service" "$UNITS/cdn-web.service" "$BIN"
 	systemctl daemon-reload
@@ -488,7 +488,7 @@ main() {
 	step() { n=$((n + 1)); [ "$n" = 1 ] || printf '  │\n'; printf '  ├ %s/%s %s\n' "$n" "$steps" "$1"; }
 
 	[ ! -e /etc/cdn/cdn.env ] || [ "$mode" = --reconfigure ] || { fresh=0; steps=2; }
-	if [ "$fresh" = 1 ]; then top "cdn · установка"; else top "cdn · обновление"; fi
+	if [ "$fresh" = 1 ]; then top "unlimit · установка"; else top "unlimit · обновление"; fi
 	# shellcheck disable=SC2064
 	trap "on_exit $mode" EXIT
 	trap 'echo; exit 130' INT
