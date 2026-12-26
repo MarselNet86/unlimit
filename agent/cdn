@@ -1,0 +1,1061 @@
+#!/usr/bin/env bash
+# cdn: туннель через CDN на своём сервере.
+#
+# Телефон обращается к CDN, CDN забирает ответы с этого сервера. Здесь их встречает nginx,
+# за ним Xray (VLESS + XHTTP). Ссылка подписки одна на все устройства.
+#
+#   cdn link            QR-код и ссылка
+#   cdn link --new      новая ссылка, старая перестаёт работать
+#   cdn link --vless    ссылка vless:// для приложений без подписок
+#   cdn status          состояние сервера и настройки
+#   cdn check           проверить весь путь: сервер, CDN, подписка, туннель
+#   cdn set             спросить все настройки заново, Enter оставляет значение
+#   cdn set ИМЯ=ЗНАЧЕНИЕ ...   изменить без вопросов
+#   cdn set --default   вернуть значения по умолчанию
+#   cdn run, cdn web    запуск Xray и nginx (их вызывает systemd)
+#
+# Этот же файл подключает install.sh: таблица настроек и проверки у них общие.
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+REPO_URL=https://github.com/MarselNet86/cdn
+CONF_DIR=/etc/cdn
+CONF=$CONF_DIR/cdn.env
+XRAY=/opt/cdn/xray
+SITE=/opt/cdn/site
+SUB_DIR=/var/lib/cdn/sub
+SOCK=/run/cdn/xray.sock
+WEB_DIR=/run/cdn-web
+
+# Настройки XHTTP, единственная таблица: по ней работают вопросы, проверка значений, cdn set
+# и cdn status. Имя в Xray | переменная | по умолчанию | от | до | вид | что это.
+# Вид: range (число или диапазон) или number. Значения подобраны замерами на MTS CDN
+TUNABLES=(
+	'scMaxEachPostBytes|SC_MAX_EACH_POST_BYTES|60000-65000|16000|1000000|range|размер куска при отправке, байт'
+	'scMinPostsIntervalMs|SC_MIN_POSTS_INTERVAL_MS|1-5|1|1000|range|пауза между кусками, мс'
+	'scMaxBufferedPosts|SC_MAX_BUFFERED_POSTS|128|16|256|number|сколько кусков сервер держит в очереди'
+	'xPaddingBytes|X_PADDING_BYTES|100-1000|50|2000|range|случайная добавка к запросу, байт'
+	'xmux.maxConnections|XMUX_MAX_CONNECTIONS|4|0|16|range|сколько соединений с CDN держать'
+	'xmux.maxConcurrency|XMUX_MAX_CONCURRENCY|0|0|100|range|потоков в одном соединении'
+	# Следующие три меняют соединение на новое, и любая не 0 может оборвать большую отправку: Xray 26.12
+	# считает отправку занятой только на первом её соединении, а второе закрывает вместе с кусками в пути.
+	# После 1000 запросов соединение закрывает сам CDN, такую смену Xray проходит без обрыва
+	'xmux.cMaxReuseTimes|XMUX_C_MAX_REUSE_TIMES|0|0|10000|range|потоков на соединение, не 0 может рвать отправки в Xray 26.12'
+	'xmux.hMaxRequestTimes|XMUX_H_MAX_REQUEST_TIMES|0|100|900|range|запросов на соединение, не 0 может рвать отправки в Xray 26.12'
+	'xmux.hMaxReusableSecs|XMUX_H_MAX_REUSABLE_SECS|0|60|3000|range|секунд на соединение, не 0 может рвать отправки в Xray 26.12'
+	'xmux.hKeepAlivePeriod|XMUX_H_KEEP_ALIVE_PERIOD|0|0|60|number|проверка связи, секунд, 0: как в браузере'
+)
+
+# --- вывод: без цвета, слева линия, которая связывает шаги. ✓ готово, ! внимание, ✗ ошибка ---
+PAD='  '
+say() { printf '%s%s\n' "$PAD" "$*"; }
+ok() { say "✓ $*"; }
+warn() { say "! $*" >&2; }
+bad() { say "✗ $*" >&2; }
+die() { bad "$*"; exit 1; }
+top() { printf '\n  ┌ %s\n  │\n' "$1"; PAD='  │   '; }
+gap() { printf '  │\n'; }
+bottom() { printf '  │\n  └ %s\n' "$1"; PAD='    '; }
+# pad ТЕКСТ ШИРИНА: дополнить пробелами; символы считаются без байтов продолжения UTF-8
+pad() { printf '%s%*s' "$1" $(($2 - $(printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c))) ''; }
+
+# есть ли кого спросить. </dev/null означает «без вопросов», даже если терминал рядом
+have_tty() { [ -t 0 ] || { ! [ /dev/stdin -ef /dev/null ] && : </dev/tty; } 2>/dev/null; }
+# input ВОПРОС: ответ в REPLY
+input() { read -r -p "$PAD$1" REPLY </dev/tty || { echo; die "Ввод прерван"; }; }
+
+# put ФАЙЛ ПРАВА ТЕКСТ [ГРУППА]: записать целиком или не трогать прежний файл, даже если отключат питание
+put() {
+	local tmp
+	tmp=$(mktemp "$1.XXXXXX") || return 1
+	if printf '%s\n' "$3" 2>/dev/null >"$tmp" && chmod "$2" "$tmp" && chgrp "${4:-root}" "$tmp" && sync "$tmp" && mv -f "$tmp" "$1"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+rnd() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+json_str() {
+	local s=${1//\\/\\\\}
+	printf '"%s"' "${s//\"/\\\"}"
+}
+
+# --- настройки -------------------------------------------------------------------
+
+row() { IFS='|' read -r T_NAME T_VAR T_DEF T_MIN T_MAX T_KIND T_TEXT <<<"$1"; }
+find_tunable() {
+	local r
+	for r in "${TUNABLES[@]}"; do
+		row "$r"
+		if [ "${1,,}" = "${T_NAME,,}" ] || [ "$1" = "$T_VAR" ]; then return 0; fi
+	done
+	return 1
+}
+
+trim() {
+	local s=${1#"${1%%[![:space:]]*}"}
+	printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+# clean_host ТЕКСТ: адрес CDN из того, что вставили: со схемой, путём, точкой в конце
+clean_host() {
+	local h=${1,,}
+	h=${h#*://} h=${h%%[/?#]*} h=${h%:443} h=${h%.}
+	WHY="Это не похоже на адрес CDN, он выглядит так: top123.mwscdn.ru"
+	if [[ $h =~ ^[0-9.]+$ || $h == *:*:* ]]; then
+		WHY="Это IP-адрес, а нужен адрес ресурса из панели CDN, например top123.mwscdn.ru"
+		return 1
+	fi
+	[ "${#h}" -le 253 ] && [[ $h =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$ ]] || return 1
+	HOST=$h
+}
+
+# assign ИМЯ ЗНАЧЕНИЕ: проверить и записать в переменную. Что не так, остаётся в WHY
+assign() {
+	local v a b octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+	v=$(trim "$2")
+	case "$1" in
+		CDN_HOST) clean_host "$v" && CDN_HOST=$HOST; return ;;
+		CDN_ADDRESS)
+			# адрес, к которому подключаются телефоны, если он не совпадает с CDN_HOST
+			if [[ $v =~ ^[0-9.]+$ ]]; then
+				WHY="CDN_ADDRESS: такого IPv4-адреса не бывает"
+				[[ $v =~ ^$octet(\.$octet){3}$ ]] || return 1
+			elif [ -n "$v" ]; then
+				clean_host "$v" || return 1
+				v=$HOST
+			fi
+			CDN_ADDRESS=$v
+			return
+			;;
+		CDN_PORT)
+			WHY="Порт: нужно число от 1 до 65535"
+			[[ $v =~ ^[1-9][0-9]{0,4}$ ]] && [ "$v" -le 65535 ] && CDN_PORT=$v
+			return
+			;;
+	esac
+	find_tunable "$1" || { WHY="Нет такой настройки: $1"; return 1; }
+	WHY="$T_NAME: нужно число от $T_MIN до $T_MAX"
+	[ "$T_KIND" = number ] || WHY+=" или диапазон через дефис"
+	[ "$T_DEF" != 0 ] || [ "$T_MIN" = 0 ] || WHY+=", либо 0"
+	v=${v//[–—]/-}
+	[[ $v =~ ^([0-9]{1,9})(-([0-9]{1,9}))?$ ]] || return 1
+	a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}))
+	[ "$a" -le "$b" ] || { WHY="$T_NAME: меньшее число пишется первым, $b-$a"; return 1; }
+	if [ "$T_KIND" = range ] && [ "$a" = 0 ] && [ "$b" != 0 ]; then
+		WHY="$T_NAME: диапазон не может начинаться с 0"
+		return 1
+	fi
+	[ "$b$T_DEF" = 00 ] || { [ "$a" -ge "$T_MIN" ] && [ "$b" -le "$T_MAX" ]; } || return 1
+	if [ "$a" = "$b" ]; then
+		v=$a
+	else
+		[ "$T_KIND" = range ] || return 1
+		v=$a-$b
+	fi
+	printf -v "$T_VAR" '%s' "$v"
+}
+
+# settle_limits [ПЕРЕМЕННАЯ ...]: с maxConcurrency и maxConnections сразу Xray не запускается.
+# Остаётся та, которую только что задали; если задали обе, это ошибка. Оба нуля тоже: когда в xmux одни
+# нули, Xray берёт свои значения, а с ними обрываются большие отправки
+settle_limits() {
+	WHY="Нужно хотя бы одно: xmux.maxConnections или xmux.maxConcurrency, оба 0 нельзя"
+	[ "$XMUX_MAX_CONCURRENCY$XMUX_MAX_CONNECTIONS" != 00 ] || return 1
+	[ "$XMUX_MAX_CONCURRENCY" != 0 ] && [ "$XMUX_MAX_CONNECTIONS" != 0 ] || return 0
+	WHY="xmux.maxConcurrency и xmux.maxConnections вместе не работают: одно из них должно быть 0"
+	if [[ " $* " == *" XMUX_MAX_CONCURRENCY "* ]]; then
+		[[ " $* " != *" XMUX_MAX_CONNECTIONS "* ]] || return 1
+		XMUX_MAX_CONNECTIONS=0
+	else
+		[[ " $* " == *" XMUX_MAX_CONNECTIONS "* ]] || return 1
+		XMUX_MAX_CONCURRENCY=0
+	fi
+}
+
+set_defaults() {
+	local r
+	for r in "${TUNABLES[@]}"; do row "$r" && printf -v "$T_VAR" '%s' "$T_DEF"; done
+}
+new_conf() { set_defaults; CDN_HOST="" CDN_ADDRESS="" CDN_PORT=443; }
+
+# всё, что попадает в конфиги и файл настроек, проходит через эту проверку
+check_conf() {
+	local r name
+	for name in CDN_HOST CDN_ADDRESS CDN_PORT; do assign "$name" "${!name:-}" || { WHY="$name. $WHY"; return 1; }; done
+	for r in "${TUNABLES[@]}"; do row "$r" && assign "$T_VAR" "${!T_VAR}" || return 1; done
+	settle_limits || return 1
+	for r in 'CDN_UUID [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' 'CDN_PATH (/[A-Za-z0-9_-]+)+' \
+		'CDN_SUB (/[A-Za-z0-9_-]+)+' 'CDN_TOKEN [A-Za-z0-9_-]{16,}' 'CDN_PADKEY [A-Za-z][A-Za-z0-9_]*' \
+		'CDN_DECRYPTION [A-Za-z0-9._-]+' 'CDN_ENCRYPTION [A-Za-z0-9._-]+'; do
+		name=${r%% *}
+		[[ ${!name:-} =~ ^${r#* }$ ]] || { WHY="Значение $name испорчено"; return 1; }
+	done
+}
+
+conf_broken() {
+	bad "$1"
+	say "Исправьте эту строку или удалите файл и запустите установку ещё раз: ссылка будет новой." >&2
+	exit 1
+}
+
+load_conf() {
+	[ "$(id -u)" = 0 ] || die "Нужны права root: выполните sudo -i и повторите команду"
+	[ -r "$CONF" ] || die "Сервер ещё не настроен, сначала выполните установку: $REPO_URL"
+	new_conf
+	# shellcheck disable=SC1090
+	. "$CONF" || conf_broken "Не удалось прочитать $CONF"
+	check_conf || conf_broken "Ошибка в $CONF. $WHY"
+}
+
+write_conf() {
+	local text name r
+	check_conf || die "$WHY"
+	text="# cdn: настройки сервера. Здесь ключи, держите файл закрытым. Менять значения: cdn set"
+	for name in CDN_HOST CDN_ADDRESS CDN_PORT CDN_UUID CDN_PATH CDN_SUB CDN_TOKEN CDN_PADKEY CDN_DECRYPTION CDN_ENCRYPTION; do
+		text+=$'\n'"$name='${!name}'"
+	done
+	for r in "${TUNABLES[@]}"; do row "$r" && text+=$'\n'"$T_VAR='${!T_VAR}'"; done
+	put "$CONF" 600 "$text" || die "Не удалось записать $CONF. Проверьте свободное место: df -h /etc"
+}
+
+# всё, что знает владелец ссылки: после замены старая ссылка бесполезна
+new_secrets() {
+	local pair
+	CDN_UUID=$("$XRAY" uuid) || return 1
+	pair=$("$XRAY" vlessenc) || return 1
+	# первая пара из двух: X25519, её ключ короче
+	CDN_DECRYPTION=$(awk -F'"' '/"decryption"/ && !n++ { print $4 }' <<<"$pair")
+	CDN_ENCRYPTION=$(awk -F'"' '/"encryption"/ && !n++ { print $4 }' <<<"$pair")
+	CDN_PATH=/$(rnd 6) CDN_SUB=/$(rnd 6) CDN_TOKEN=$(rnd 16) CDN_PADKEY=$(rnd 2 | tr 0-9a-f g-v)
+}
+
+# ask_tunables [ПЕРЕМЕННАЯ ...]: спросить настройки, кроме перечисленных: на них уже ответили
+ask_tunables() {
+	local r done=" $* "
+	for r in "${TUNABLES[@]}"; do
+		row "$r"
+		if [ "$T_VAR" = XMUX_MAX_CONCURRENCY ] && [ "$XMUX_MAX_CONNECTIONS" != 0 ]; then
+			[ "$XMUX_MAX_CONCURRENCY" = 0 ] || say "xmux.maxConcurrency теперь 0: вместе с maxConnections не работает"
+			XMUX_MAX_CONCURRENCY=0
+			continue
+		fi
+		[[ $done != *" $T_VAR "* ]] || continue
+		while :; do
+			input "$T_NAME, $T_TEXT [${!T_VAR}]: "
+			if [ -z "$(trim "$REPLY")" ] || assign "$T_NAME" "$REPLY"; then
+				[ "$T_VAR" != XMUX_MAX_CONCURRENCY ] || settle_limits && break
+			fi
+			bad "$WHY"
+		done
+	done
+}
+
+# --- сервер ----------------------------------------------------------------------
+
+# значение для JSON: число как есть, диапазон строкой
+val() { case "$1" in *-*) printf '"%s"' "$1" ;; *) printf '%s' "$1" ;; esac; }
+
+# Общее для сервера и телефона. Меняются только вместе, поэтому записаны один раз.
+# GET: другие методы CDN не пропускает. Сессия и номер куска в пути: одинаковые адреса CDN ставит в очередь
+xhttp_common() {
+	printf '"sessionIDPlacement":"path","seqPlacement":"path","uplinkHTTPMethod":"GET","uplinkDataPlacement":"body",'
+	printf '"xPaddingObfsMode":true,"xPaddingMethod":"tokenish","xPaddingPlacement":"query","xPaddingKey":"%s"' "$CDN_PADKEY"
+}
+
+# Размер куска и длину добавки сервер принимает любые из допустимых: пока подписка в телефоне
+# не обновилась, он работает со старыми значениями
+server_json() {
+	local post padding dns own
+	# отвечает самый быстрый: серверы имён хостера или публичные, которые он может закрывать
+	dns=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ { printf "\"udp+local://%s\", ", $2 }' /etc/resolv.conf 2>/dev/null)
+	# фаервол пропускает сервер к нему самому, поэтому из туннеля его внешние адреса тоже закрыты
+	own=$(ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); printf "\"%s\", ", $4 }')
+	find_tunable scMaxEachPostBytes && post=$T_MAX
+	find_tunable xPaddingBytes && padding=$T_MIN-$T_MAX
+	cat <<EOF
+{
+  "log": {"loglevel": "warning", "access": "none"},
+  "dns": {"servers": [$dns"udp+local://1.1.1.1", "udp+local://8.8.8.8"], "queryStrategy": "UseIPv4", "enableParallelQuery": true},
+  "inbounds": [{
+    "tag": "cdn", "listen": "$SOCK,0666", "protocol": "vless",
+    "settings": {"clients": [{"id": "$CDN_UUID"}], "decryption": "$CDN_DECRYPTION"},
+    "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {
+      "path": "$CDN_PATH", "mode": "packet-up",
+      "extra": {$(xhttp_common), "xPaddingBytes": "$padding", "scMaxEachPostBytes": $post,
+        "scMaxBufferedPosts": $SC_MAX_BUFFERED_POSTS, "serverMaxHeaderBytes": 65536}
+    }},
+    "sniffing": {"enabled": true, "routeOnly": true, "destOverride": []}
+  }],
+  "outbounds": [
+    {"tag": "direct", "protocol": "freedom",
+     "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4", "tcpKeepAliveInterval": 15}},
+     "settings": {"firewall": [
+       {"action": "block", "delay": "0-1", "logLevel": "none", "network": "udp", "port": "443"},
+       {"action": "block", "delay": "0-1", "logLevel": "none", "ip": [$own"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
+         "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+         "224.0.0.0/3", "::/127", "64:ff9b::/96", "fc00::/7", "fe80::/10", "ff00::/8"]}
+     ]}},
+    {"tag": "block", "protocol": "freedom",
+     "settings": {"firewall": [{"action": "block", "delay": "0-1", "logLevel": "none"}]}}
+  ],
+  "routing": {"rules": [{"protocol": ["bittorrent"], "outboundTag": "block"}]}
+}
+EOF
+}
+
+cmd_run() {
+	load_conf
+	umask 077
+	put /run/cdn/server.json 600 "$(server_json)" || die "Не удалось записать конфиг Xray"
+	rm -f "$SOCK"
+	exec "$XRAY" run -c /run/cdn/server.json
+}
+
+# Посредник между CDN и Xray. CDN обрывает ответ, в котором 5 секунд не было ни байта: гибнут молчащие
+# соединения и куски отправки, которые ждут медленного получателя. Поэтому каждые 3 секунды тишины уходит
+# ведущий ноль размера следующего куска HTTP/1.1: CDN видит движение, а до телефона лишнее не доходит.
+# После такого ответа nginx не умеет продолжать соединение с CDN, и следующие запросы туннеля посредник
+# принимает сам: это экономит 0,1 с на каждом. Остальные запросы он не трогает, а закрывает соединение:
+# CDN повторяет их на новом, и там отвечает nginx.
+# Память под ждущие куски ограничена. Кому места не хватило, того через 5 секунд обрывает CDN
+tunnel_lua() {
+	cat <<'EOF'
+local path, pad = ngx.var.cdn_path, "?" .. ngx.var.cdn_padkey .. "="
+local edge = ngx.req.socket(true)
+if not edge then return ngx.exit(400) end
+-- CDN закрывает свободное соединение через 40 с, сервер не должен успеть раньше
+edge:settimeouts(1000, 600000, 60000)
+
+-- память под куски отправки: held у тех, кого держим нулями, all у всех сразу. open: сколько запросов открыто.
+-- Счётчики свои у каждого процесса nginx и пропадают вместе с ним
+local mem = package.loaded.cdn_mem or { held = 0, all = 0, open = 0 }
+package.loaded.cdn_mem = mem
+local limit = ngx.var.cdn_hold / ngx.worker.count()
+-- замер: сам nginx тратит на открытый запрос около 85 КБ при любой длине куска. Больше 3500 не
+-- поместится в worker_connections: на запрос нужны два соединения
+local most = math.min(limit / 80000, 3500)
+-- сессии, где потерялся кусок: продолжить их нельзя, только закрыть
+local dead = ngx.shared.cdn_dead
+
+local function reply(status, framing)
+	return edge:send({ "HTTP/1.1 ", status, "\r\nDate: ", ngx.http_time(ngx.time()), "\r\nContent-Type: text/event-stream",
+		"\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\n", framing, "\r\n\r\n" })
+end
+
+-- true: ответ отдан целиком, по соединению можно принимать следующий запрос
+local function serve(uri, size, cost)
+	local xray, started, held, line, err = ngx.socket.tcp(), false, false, nil, nil
+	local session = uri:sub(#path + 2):match("^[^/?]+") or ""
+	xray:settimeouts(3000, 60000, 3000)
+	-- больше, чем выдержит память: этот запрос прочитать, не передавать и ответить ошибкой. Первыми
+	-- отказываем большим кускам, потом маленьким (с них начинается новое соединение), потом скачиваниям
+	local share = size == 0 and 1.25 or size < 16000 and 1.15 or 1
+	local room = mem.open <= most * share and (size < 16000 or mem.all <= limit * 2)
+	local up = room and not dead:get(session) and xray:connect("unix:/run/cdn/xray.sock")
+	if up then xray:send({ "GET ", uri, " HTTP/1.0\r\nHost: localhost\r\nContent-Length: ", size, "\r\n\r\n" }) end
+	while size > 0 do
+		local data = edge:receive(math.min(size, 16384))
+		if not data then xray:close() return end
+		if up then up = xray:send(data) end
+		size = size - #data
+	end
+	if up then line, err = xray:receive("*l") end
+
+	while err == "timeout" do
+		if cost > 0 and not held then
+			held = mem.held + cost <= limit
+			if not held then
+				line, err = xray:receive("*l")
+				break
+			end
+			mem.held = mem.held + cost
+		end
+		started = started or reply("200 OK", "Transfer-Encoding: chunked")
+		if not started or not edge:send("0") then break end
+		line, err = xray:receive("*l")
+	end
+	if held then mem.held = mem.held - cost end
+
+	if not line or not line:find("^HTTP/1%.%d 200") then
+		-- начатый ответ просто обрывается, и телефон тоже видит ошибку
+		if not started then reply("502 Bad Gateway", "Connection: close\r\nContent-Length: 0") end
+		-- Xray не замечает, что мы ушли, и держит кусок до конца сессии. Поэтому сессию закрываем,
+		-- а кусок считаем, пока Xray его не отпустит
+		if cost > 0 then dead:set(session, true, 300) end
+		while err == "timeout" do line, err = xray:receive("*l") end
+		xray:close()
+		return
+	end
+	repeat line = xray:receive("*l") until not line or line == ""
+	if cost > 0 and not started then
+		xray:close()
+		return reply("200 OK", "Content-Length: 0")
+	end
+
+	local alive = started or reply("200 OK", "Transfer-Encoding: chunked")
+	while alive and not dead:get(session) do
+		local data
+		data, err = xray:receiveany(16384)
+		if data then alive = edge:send({ string.format("%x\r\n", #data), data, "\r\n" })
+		elseif err == "timeout" then alive = edge:send("0")
+		else xray:close() return edge:send("0\r\n\r\n") end
+	end
+	xray:close()
+end
+
+-- следующий запрос туннеля в том же соединении: адрес и длина тела. Без адреса соединение закрываем
+local function next_request()
+	local line, size = edge:receive("*l"), 0
+	local uri = line and line:match("^GET (%S+) HTTP/1%.1$")
+	if not uri or uri:sub(1, #path) ~= path or not uri:find(pad, 1, true) then return end
+	repeat
+		line = edge:receive("*l")
+		if not line then return end
+		local name, value = line:match("^([%w-]+):%s*(.-)%s*$")
+		name = name and name:lower()
+		if name == "transfer-encoding" then return end
+		if name == "content-length" then size = tonumber(value) end
+	until line == ""
+	if size and size <= 1048576 then return uri, size end
+end
+
+local uri, size = ngx.var.request_uri, tonumber(ngx.var.http_content_length) or 0
+while uri do
+	-- замер: кусок в 64 КБ, пока ждёт, занимает около 200 КБ, половину в nginx и половину в Xray
+	local cost = size > 0 and size * 2 + 100000 or 0
+	mem.all, mem.open = mem.all + cost, mem.open + 1
+	local alive = serve(uri, size, cost)
+	mem.all, mem.open = mem.all - cost, mem.open - 1
+	if not alive or ngx.worker.exiting() then return end
+	uri, size = next_request()
+end
+EOF
+}
+
+nginx_conf() {
+	local v6="" hold workers
+	# под куски отправки, которые ждут медленного получателя: шестая часть памяти, но не больше 1,4 ГБ:
+	# вместе с расходами самого nginx это должно войти в MemoryMax службы cdn-web. Её делят процессы
+	# nginx, и каждому нужно хотя бы 150 МБ: столько занимает быстрая отправка с одного телефона
+	hold=$(awk '/^MemTotal/ { m = int($2 * 1024 / 6); print (m > 1400000000 ? 1400000000 : m) }' /proc/meminfo)
+	workers=$((hold / 150000000))
+	[ "$workers" -le "$(nproc)" ] || workers=$(nproc)
+	[ "$workers" -ge 1 ] || workers=1
+	[ ! -e /proc/net/if_inet6 ] || v6="listen [::]:$CDN_PORT ssl default_server backlog=4096;"
+	cat <<EOF
+load_module /usr/lib/nginx/modules/ndk_http_module.so;
+load_module /usr/lib/nginx/modules/ngx_http_lua_module.so;
+user www-data;
+worker_processes $workers;
+worker_rlimit_nofile 65535;
+pid $WEB_DIR/nginx.pid;
+error_log stderr warn;
+events { worker_connections 8192; multi_accept on; }
+http {
+	include /etc/nginx/mime.types;
+	default_type application/octet-stream;
+	# в строках о запросах есть секретный путь и адреса, поэтому в журнал идут только ошибки запуска
+	access_log off;
+	error_log /dev/null;
+	server_tokens off;
+	sendfile on; tcp_nopush on; tcp_nodelay on;
+	reset_timedout_connection on;
+	client_body_temp_path $WEB_DIR/body;
+	proxy_temp_path $WEB_DIR/proxy;
+	fastcgi_temp_path $WEB_DIR/fcgi;
+	uwsgi_temp_path $WEB_DIR/uwsgi;
+	scgi_temp_path $WEB_DIR/scgi;
+	lua_socket_buffer_size 16k;
+	lua_socket_log_errors off;
+	lua_shared_dict cdn_dead 1m;
+
+	# приложения на ядре Xray получают готовый конфиг с маршрутами, остальные ссылку vless://
+	map \$http_user_agent \$cdn_sub {
+		default link.txt;
+		"~*^(happ|incy|v2rayn|v2raytun|v2box|streisand)" config.json;
+	}
+	server {
+		listen $CDN_PORT ssl default_server backlog=4096;
+		$v6
+		server_name _;
+		ssl_certificate $CONF_DIR/tls/cert.pem;
+		ssl_certificate_key $CONF_DIR/tls/key.pem;
+		ssl_protocols TLSv1.2 TLSv1.3;
+		ssl_session_cache shared:web:10m; ssl_session_timeout 4h;
+		keepalive_timeout 300s; keepalive_requests 100000;
+		client_header_buffer_size 4k; # обычный запрос входит целиком, большие буферы не занимаются
+		client_max_body_size 1m; # кусок отправки, scMaxEachPostBytes не больше миллиона
+		# ответ без этого заголовка CDN кладёт в кэш
+		add_header Cache-Control "no-store, no-transform" always;
+
+		root $SITE;
+		location / { try_files \$uri \$uri/index.html =404; }
+
+		# туннель. Чужой запрос получает ту же страницу, что и любой неизвестный адрес
+		location ~ ^$CDN_PATH/[^/]+ {
+			if (\$arg_$CDN_PADKEY = "") { return 404; }
+			set \$cdn_path $CDN_PATH/;
+			set \$cdn_padkey $CDN_PADKEY;
+			set \$cdn_hold $hold;
+			content_by_lua_file $WEB_DIR/tunnel.lua;
+		}
+
+		location = $CDN_SUB/$CDN_TOKEN {
+			root $SUB_DIR;
+			try_files /\$cdn_sub =404;
+			types { }
+			default_type "text/plain; charset=utf-8";
+			add_header Cache-Control "no-store, no-transform" always;
+			add_header profile-title "$CDN_HOST" always;
+			add_header profile-update-interval 12 always;
+		}
+		# каждый раз новый ответ: по нему cdn check видит, что CDN дошёл сюда и ничего не кэширует
+		location = $CDN_SUB/$CDN_TOKEN/now {
+			default_type text/plain;
+			return 200 "\$request_id\n";
+		}
+	}
+}
+EOF
+}
+
+cmd_web() {
+	load_conf
+	umask 022
+	if ! render_sub || ! put "$WEB_DIR/tunnel.lua" 644 "$(tunnel_lua)" || ! put "$WEB_DIR/nginx.conf" 600 "$(nginx_conf)"; then
+		die "Не удалось записать конфиг nginx"
+	fi
+	# полный путь: модуль Lua подходит только к nginx из того же дистрибутива
+	exec /usr/sbin/nginx -c "$WEB_DIR/nginx.conf" -g 'daemon off;'
+}
+
+# --- телефон ---------------------------------------------------------------------
+
+# поля XHTTP на стороне телефона, одной строкой: они же идут в ссылку vless://
+client_extra() {
+	printf '{%s,"xPaddingBytes":%s,"scMaxEachPostBytes":%s,"scMinPostsIntervalMs":%s,"xmux":{' "$(xhttp_common)" \
+		"$(val "$X_PADDING_BYTES")" "$(val "$SC_MAX_EACH_POST_BYTES")" "$(val "$SC_MIN_POSTS_INTERVAL_MS")"
+	# все шесть полей сразу: одно заданное поле отключает умолчания остальных
+	printf '"maxConcurrency":%s,"maxConnections":%s,"cMaxReuseTimes":%s,"hMaxRequestTimes":%s,"hMaxReusableSecs":%s,"hKeepAlivePeriod":%s}}' \
+		"$(val "$XMUX_MAX_CONCURRENCY")" "$(val "$XMUX_MAX_CONNECTIONS")" "$(val "$XMUX_C_MAX_REUSE_TIMES")" \
+		"$(val "$XMUX_H_MAX_REQUEST_TIMES")" "$(val "$XMUX_H_MAX_REUSABLE_SECS")" "$(val "$XMUX_H_KEEP_ALIVE_PERIOD")"
+}
+
+proxy_outbound() {
+	cat <<EOF
+{
+      "tag": "proxy", "protocol": "vless",
+      "settings": {"address": "${CDN_ADDRESS:-$CDN_HOST}", "port": 443, "id": "$CDN_UUID", "encryption": "$CDN_ENCRYPTION"},
+      "streamSettings": {
+        "network": "xhttp", "security": "tls",
+        "tlsSettings": {"serverName": "$CDN_HOST", "fingerprint": "chrome", "alpn": ["h2", "http/1.1"]},
+        "xhttpSettings": {"host": "$CDN_HOST", "path": "$CDN_PATH", "mode": "packet-up", "extra": $(client_extra)}
+      }
+    }
+EOF
+}
+
+urlencode() {
+	local s=$1 i c
+	for ((i = 0; i < ${#s}; i++)); do
+		c=${s:i:1}
+		case "$c" in [A-Za-z0-9._~-]) printf '%s' "$c" ;; *) printf '%%%02X' "'$c" ;; esac
+	done
+}
+
+vless_link() {
+	printf 'vless://%s@%s:443?encryption=%s&type=xhttp&security=tls&sni=%s&host=%s&path=%s&mode=packet-up&fp=chrome&alpn=h2%%2Chttp%%2F1.1&extra=%s#%s\n' \
+		"$CDN_UUID" "${CDN_ADDRESS:-$CDN_HOST}" "$CDN_ENCRYPTION" "$CDN_HOST" "$CDN_HOST" "$(urlencode "$CDN_PATH")" \
+		"$(urlencode "$(client_extra)")" "$CDN_HOST"
+}
+
+# Умная маршрутизация, как в s3-boost: российские сайты, банки, госуслуги, маркетплейсы, торренты
+# и SSH идут напрямую, остальное через туннель. QUIC через туннель закрыт: приложения сразу берут TCP
+client_json() {
+	cat <<EOF
+[{
+  "remarks": "$CDN_HOST",
+  "log": {"loglevel": "warning"},
+  "dns": $(client_dns),
+  "inbounds": $(client_inbounds),
+  "outbounds": [
+    $(proxy_outbound),
+    {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}},
+    {"tag": "block", "protocol": "blackhole"},
+    {"tag": "dns-out", "protocol": "dns"}
+  ],
+  "policy": {
+    "levels": {"8": {"connIdle": 300, "handshake": 4, "uplinkOnly": 5, "downlinkOnly": 10}},
+    "system": {"statsOutboundDownlink": true, "statsOutboundUplink": true}
+  },
+  "stats": {},
+  "routing": $(client_routing)
+}]
+EOF
+}
+
+# DNS: зарубежный через туннель, для российских доменов Яндекс напрямую
+client_dns() {
+	cat <<'EOF'
+{
+    "hosts": {
+      "common.dot.dns.yandex.net": ["77.88.8.8", "77.88.8.1"],
+      "dns.google": ["8.8.8.8", "8.8.4.4"],
+      "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+      "lkfl2.nalog.ru": "213.24.64.175",
+      "lknpd.nalog.ru": "213.24.64.181"
+    },
+    "servers": [
+      "https://one.one.one.one/dns-query",
+      "https://dns.google/dns-query",
+      {"address": "https://common.dot.dns.yandex.net/dns-query", "domains": [
+        "geosite:category-ru", "regexp:\\.ru$", "regexp:\\.su$", "regexp:\\.xn--p1ai$", "regexp:\\.xn--p1acf$",
+        "regexp:\\.xn--p1ag$", "geosite:private"
+      ]}
+    ],
+    "queryStrategy": "UseIPv4", "disableCache": false, "disableFallback": false, "tag": "dns_inbound"
+  }
+EOF
+}
+
+client_inbounds() {
+	local sniffing='{"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}'
+	cat <<EOF
+[
+    {"tag": "socks", "listen": "127.0.0.1", "port": 10808, "protocol": "socks",
+     "settings": {"auth": "noauth", "udp": true}, "sniffing": $sniffing},
+    {"tag": "http", "listen": "127.0.0.1", "port": 10809, "protocol": "http",
+     "settings": {"allowTransparent": false}, "sniffing": $sniffing}
+  ]
+EOF
+}
+
+client_routing() {
+	cat <<'EOF'
+{
+    "domainMatcher": "hybrid", "domainStrategy": "AsIs",
+    "rules": [
+      {"type": "field", "network": "udp", "port": "53", "outboundTag": "dns-out"},
+      {"type": "field", "domain": ["domain:one.one", "domain:dns.google"], "outboundTag": "proxy"},
+      {"type": "field", "ip": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"], "outboundTag": "proxy"},
+      {"type": "field", "domain": ["domain:yandex.net"], "outboundTag": "direct"},
+      {"type": "field", "ip": ["77.88.8.8", "77.88.8.1"], "outboundTag": "direct"},
+      {"type": "field", "domain": [
+        "domain:oneme.ru", "domain:max.ru", "full:ifconfig.me", "full:api.ipify.org", "full:checkip.amazonaws.com"
+      ], "outboundTag": "direct"},
+      {"type": "field", "domain": [
+        "domain:t-bank-app.ru", "domain:*.t-bank-app.ru", "domain:tbank.ru", "domain:*.tbank.ru",
+        "domain:tinkoff.ru", "domain:*.tinkoff.ru", "domain:sberbank.ru", "domain:*.sberbank.ru", "domain:vtb.ru",
+        "domain:*.vtb.ru", "domain:otpbank.ru", "domain:*.otpbank.ru", "domain:alfabank.ru", "domain:*.alfabank.ru"
+      ], "outboundTag": "direct"},
+      {"type": "field", "ip": [
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+        "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+        "224.0.0.0/4", "240.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "87.240.128.0/18",
+        "93.186.224.0/20", "95.163.32.0/19", "185.32.248.0/22"
+      ], "outboundTag": "direct"},
+      {"type": "field", "domain": [
+        "domain:local", "domain:localhost", "domain:vk.ru", "domain:vkuser.net", "domain:vk-analytics.ru",
+        "domain:vk.com", "domain:userapi.com", "domain:vkuserphoto.ru", "domain:okcdn.ru", "domain:avito.ru",
+        "domain:uxfeedback.ru", "domain:vtb.ru", "domain:gosuslugi.ru", "domain:gov.ru",
+        "domain:nlhfd1.icloud-content.com", "domain:hc-avto.ru", "domain:drive2.ru", "domain:ozonru.me",
+        "domain:voskhod.ru", "domain:avito.st", "domain:yandexadexchange.net", "domain:api.oneme.ru",
+        "domain:sdk-api.apptracer.ru", "domain:tracker-api.vk-analytics.ru", "domain:i.oneme.ru",
+        "domain:ipv4-internet.yandex.net", "domain:iitrust.ru", "domain:2gis.com", "domain:img.hhcdn.ru",
+        "domain:ozon.ru", "domain:ozonusercontent.com", "domain:ozone.ru", "domain:dns-shop.ru",
+        "domain:kinopoisk.ru", "domain:yandex.com", "domain:yandex.ru", "domain:yandex.net", "domain:yandex.st",
+        "domain:vk.me", "domain:mail.ru", "domain:paywb.com", "domain:wb.ru", "domain:wbbasket.ru",
+        "domain:wildberries.ru", "domain:geobasket.ru", "domain:icmp0.ru", "domain:rtbcdn.ru", "domain:rutube.ru",
+        "domain:yastatic.net", "domain:skcrtxr.com", "domain:weborama.fr", "domain:weborama-tech.ru",
+        "domain:hh.ru", "domain:yadro.ru", "domain:vkuseraudio.ru", "domain:2gis.ru", "domain:vkusvill.ru",
+        "domain:5ka.ru", "domain:emex.ru", "domain:megamarket.tech", "domain:lemanapro.ru", "domain:lamoda.ru",
+        "domain:lmcdn.ru", "domain:megamarket.ru", "domain:5ka-cdn.x5static.net", "domain:x5media.ru",
+        "domain:x5.ru", "domain:magnit.ru", "domain:chizhik.club", "domain:vkuseraudio.net",
+        "domain:static-storage.net", "domain:naydex.net", "domain:samokat.ru", "domain:servicepipe.ru",
+        "domain:tochka.com", "domain:gismeteo.ru", "domain:gismeteo.st", "domain:auto.ru", "domain:bmwclub.ru",
+        "domain:cdn-tinkoff.ru", "domain:alfabank.ru", "domain:nspk.ru", "domain:tinkoffinsurance.ru",
+        "domain:detmir.ru", "domain:elpts.ru", "domain:ok.ru", "domain:kdl.ru", "domain:ostrovok.ru",
+        "domain:fastrovok.net", "domain:edna.ru", "domain:aeroflot.ru", "domain:online-express.ru",
+        "domain:r-express.ru", "domain:rzd.ru", "domain:flypobeda.ru", "domain:pushkinmuseum.art", "domain:mxat.ru",
+        "domain:drom.ru", "domain:flavii.ru", "domain:tevas.team", "domain:lecar.ru", "domain:vseinstrumenti.ru",
+        "domain:servicepipe.tech", "domain:krraero.ru", "domain:rostics.ru", "domain:citydrive.ru",
+        "domain:kuper.ru", "domain:farpost.ru", "domain:amediateka.ru", "domain:tutu.ru", "domain:opti-24.ru",
+        "domain:dom.ru", "domain:cdek.ru", "domain:tinkoff.ru", "domain:t-static.ru", "domain:tencent.mm",
+        "domain:dixy.ru", "domain:yandex-net.ru", "domain:xn--80ajghhoc2aj1c8b.xn--p1ai", "domain:serving-sys.ru",
+        "domain:dzen.ru", "domain:imgsmail.ru", "domain:nalog.ru", "domain:sputnik.ru", "domain:mosenergosbyt.ru",
+        "domain:spb.ru", "domain:mos.ru", "domain:mcs-school.ru", "domain:mts.ru", "domain:ivi.ru", "domain:av.ru",
+        "domain:pochta.ru", "domain:leknsk.ru", "domain:avtodor-tr.ru", "domain:avto.ru", "domain:trudvsem.ru",
+        "domain:rambler.ru", "domain:sbrf.ru", "domain:efin.ru", "domain:wheely.mobi", "domain:wheely.app",
+        "domain:rdgw.fiverok.ru", "domain:oneme.ru", "domain:trace-flow.ru", "domain:adriver.ru",
+        "domain:rustore.ru", "domain:dbankcloud.ru", "domain:ya.ru", "domain:max.ru", "domain:bk6bba-resources.ru",
+        "domain:glopro.ru", "domain:rn-card.ru", "domain:licard.com", "domain:mvideo.ru", "domain:photo.auto.ru",
+        "domain:genotek.ru", "domain:click.ru", "domain:gu-st.ru", "domain:sberazs.ru", "domain:webim.ru",
+        "domain:trbcdn.net", "domain:otpbank.ru"
+      ], "outboundTag": "direct"},
+      {"type": "field", "ip": ["185.73.194.0/24", "185.73.195.0/24"], "outboundTag": "direct"},
+      {"type": "field", "protocol": ["bittorrent"], "outboundTag": "direct"},
+      {"type": "field", "port": "22", "outboundTag": "direct"},
+      {"type": "field", "domain": [
+        "avito.st", "geosite:category-ru", "regexp:.*\\.ru$", "regexp:.*\\.xn--p1ai$", "regexp:.*\\.xn--p1acf$",
+        "regexp:.*\\.xn--p1ag$"
+      ], "outboundTag": "direct"},
+      {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
+      {"type": "field", "domain": ["geosite:private"], "outboundTag": "direct"},
+      {"type": "field", "ip": ["geoip:ru"], "outboundTag": "direct"},
+      {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"},
+      {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+    ]
+  }
+EOF
+}
+
+# подписка: два файла, nginx выбирает нужный по приложению
+render_sub() {
+	mkdir -p "$SUB_DIR" && chgrp www-data "$SUB_DIR" && chmod 750 "$SUB_DIR" &&
+		put "$SUB_DIR/config.json" 640 "$(client_json)" www-data &&
+		put "$SUB_DIR/link.txt" 640 "$(vless_link | base64 -w0)" www-data
+}
+
+# --- проверка --------------------------------------------------------------------
+
+origin_url() {
+	local ip port=":$CDN_PORT"
+	ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }')
+	case "$ip" in
+		# за NAT сервер не знает своего внешнего адреса
+		'' | 10.* | 127.* | 192.168.* | 172.1[6-9].* | 172.2?.* | 172.3[01].* | 100.6[4-9].* | 100.[7-9]?.* | 100.1[01]?.* | 100.12[0-7].*)
+			ip="<IP этого сервера>" ;;
+	esac
+	[ "$port" != :443 ] || port=""
+	printf 'https://%s%s' "$ip" "$port"
+}
+
+active() { systemctl is-active --quiet "$1"; }
+http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+xray_up() { active cdn && [ "$(http_code --unix-socket "$SOCK" http://localhost/)" != 000 ]; }
+web_up() { active cdn-web && [ "$(http_code -k "https://127.0.0.1:$CDN_PORT/")" != 000 ]; }
+# systemctl возвращается раньше, чем службы начинают слушать
+wait_up() {
+	local i
+	for i in {1..40}; do
+		if xray_up && web_up; then return 0; fi
+		sleep 0.5
+	done
+	return 1
+}
+# что не работает и чем запустить. Журнал нужен, только если служба упала, а не остановлена
+server_failed() {
+	local unit name line
+	for unit in cdn cdn-web; do
+		if [ "$unit" = cdn ]; then name=Xray; else name=nginx; fi
+		if { [ "$unit" = cdn ] && xray_up; } || { [ "$unit" = cdn-web ] && web_up; }; then continue; fi
+		if [ "$(systemctl is-active "$unit")" = inactive ]; then
+			bad "$name остановлен"
+		else
+			bad "$name не работает. Последнее в журнале:"
+			journalctl -u "$unit" -n 6 --no-pager -o cat 2>/dev/null | while IFS= read -r line; do say "  ${line:0:160}"; done >&2
+			say "Весь журнал: journalctl -u $unit -n 50" >&2
+		fi
+	done
+	say "Запустить: systemctl restart cdn" >&2
+}
+restart_server() {
+	if ! systemctl restart cdn cdn-web || ! wait_up; then
+		server_failed
+		exit 1
+	fi
+}
+
+TMP="" CLIENT=""
+cleanup() {
+	[ -z "$CLIENT" ] || kill "$CLIENT" 2>/dev/null || true
+	[ -z "$TMP" ] || rm -rf "$TMP"
+	TMP="" CLIENT=""
+}
+
+# edge_get ФАЙЛ ПУТЬ [аргументы curl]: запрос через CDN, печатает код HTTP.
+# Адрес идёт через -K: путь секретный, а аргументы процесса видны всем на сервере
+edge_get() {
+	local out=$1 path=$2
+	shift 2
+	curl -s -o "$out" -w '%{http_code}' --max-time 20 "$@" \
+		--connect-to "$CDN_HOST:443:${CDN_ADDRESS:-$CDN_HOST}:443" -K <(printf 'url = "https://%s%s"\n' "$CDN_HOST" "$path")
+}
+
+check_edge() {
+	local code rc again
+	code=$(edge_get "$TMP/a" "$CDN_SUB/$CDN_TOKEN/now") && rc=0 || rc=$?
+	if [ "$code" = 200 ] && grep -qxE '[0-9a-f]{32}' "$TMP/a"; then
+		ok "CDN доходит до сервера"
+		again=$(edge_get "$TMP/b" "$CDN_SUB/$CDN_TOKEN/now") || true
+		[ "$again" = 200 ] && cmp -s "$TMP/a" "$TMP/b" || return 0
+		bad "CDN отдаёт сохранённые ответы вместо свежих"
+		say "Выключите кэширование в панели CDN: с ним туннель не работает." >&2
+		return 1
+	fi
+	case "$rc:$code" in
+		6:*)
+			if ! timeout 10 getent ahosts github.com >/dev/null; then
+				bad "Сервер не находит в интернете ни одного адреса: не работает сеть или DNS"
+				say "Проверьте: ping -c 3 1.1.1.1, затем getent hosts github.com" >&2
+				return 1
+			fi
+			bad "Адрес $CDN_HOST не найден"
+			say "Сверьте его с панелью CDN. Исправить: cdn set CDN_HOST=адрес" >&2
+			;;
+		35:* | 51:* | 60:*)
+			bad "По адресу $CDN_HOST нет подходящего сертификата"
+			say "Сверьте адрес с панелью CDN: при опечатке ошибка такая же. Исправить: cdn set CDN_HOST=адрес" >&2
+			say "Если адрес верный, подождите: новый ресурс CDN получает сертификат не сразу." >&2
+			say "Для своего домена добавьте сертификат в панели." >&2
+			;;
+		*:000)
+			bad "CDN не отвечает (ошибка curl $rc)"
+			say "Проверьте, что ресурс $CDN_HOST в панели CDN включён." >&2
+			;;
+		*:50? | *:52?)
+			bad "CDN не может подключиться к этому серверу (код $code)"
+			say "Источник в панели CDN: $(origin_url)" >&2
+			say "Порт $CDN_PORT должен быть открыт и в фаерволе у хостинга, и на самом сервере (ufw, iptables)." >&2
+			;;
+		*:403)
+			bad "CDN отклоняет запросы (код 403)"
+			say "Уберите в панели CDN ограничения по странам и адресам." >&2
+			;;
+		*)
+			bad "CDN отвечает, но не от этого сервера (код $code)"
+			say "Источник в панели CDN: $(origin_url)" >&2
+			say "Кэширование и правила перезаписи адресов там должны быть выключены." >&2
+			;;
+	esac
+	return 2
+}
+
+check_sub() {
+	local code
+	code=$(edge_get "$TMP/config" "$CDN_SUB/$CDN_TOKEN" -A Happ/1) || true
+	if [ "$code" = 200 ] && cmp -s "$TMP/config" "$SUB_DIR/config.json"; then
+		ok "Подписка открывается"
+		return 0
+	fi
+	bad "Подписка через CDN приходит с ошибкой (код $code)"
+	say "Выключите в панели CDN кэширование, сжатие и оптимизацию файлов." >&2
+	return 1
+}
+
+# настоящий клиент Xray с тем же конфигом, что у телефона, только запущен на этом сервере
+check_tunnel() {
+	local port url out _
+	out=$(proxy_outbound)
+	# Xray носит свой список корневых сертификатов, а на сервере правильнее системный
+	put "$TMP/outbound.json" 600 "{\"outbounds\": [${out/\"serverName\"/\"useSystemCA\": true, \"serverName\"}]}" || return 1
+	for _ in 1 2; do
+		port=$((20000 + RANDOM % 20000))
+		put "$TMP/inbound.json" 600 "{\"inbounds\": [{\"listen\": \"127.0.0.1\", \"port\": $port, \"protocol\": \"socks\"}]}" || return 1
+		"$XRAY" run -c "$TMP/inbound.json" -c "$TMP/outbound.json" >/dev/null 2>&1 &
+		CLIENT=$!
+		until (: </dev/tcp/127.0.0.1/$port) 2>/dev/null || ! kill -0 "$CLIENT" 2>/dev/null; do sleep 0.2; done
+		for url in https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204; do
+			out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --max-time 20 --proxy "socks5h://127.0.0.1:$port" "$url")
+			if [ "${out% *}" = 204 ]; then
+				ok "Туннель через CDN работает: сайт открылся за $(printf '%.1f' "${out#* }") с"
+				return 0
+			fi
+		done
+		kill "$CLIENT" 2>/dev/null
+		wait "$CLIENT" 2>/dev/null
+		CLIENT=""
+	done
+	if [ "$(http_code --max-time 10 https://www.gstatic.com/generate_204)" = 204 ]; then
+		bad "Туннель не работает: сайт через него не открылся"
+		say "Повторите через минуту: cdn check. Журнал: journalctl -u cdn -n 30" >&2
+	else
+		bad "Этот сервер сам не выходит в интернет, поэтому и туннель не работает"
+		say "Проверьте сеть и DNS: curl -v https://www.gstatic.com/generate_204" >&2
+	fi
+	return 1
+}
+
+# run_checks: 0, только если прошли все проверки
+run_checks() {
+	local failed=0
+	if ! xray_up || ! web_up; then
+		server_failed
+		return 1
+	fi
+	ok "Сервер запущен"
+	TMP=$(mktemp -d /run/cdn-check.XXXXXX) || { bad "Не удалось создать временную папку в /run"; return 1; }
+	check_edge || failed=$?
+	# если CDN не доходит до сервера, остальное проверять нечего
+	if [ "$failed" != 2 ]; then
+		check_sub || failed=1
+		check_tunnel || failed=1
+	fi
+	cleanup
+	[ "$failed" = 0 ]
+}
+
+# --- команды ---------------------------------------------------------------------
+
+# QR-код и ссылка без линии слева, чтобы их было легко выделить и скопировать
+show_link() {
+	local url="https://$CDN_HOST$CDN_SUB/$CDN_TOKEN"
+	echo
+	if command -v qrencode >/dev/null; then
+		# ссылка идёт через stdin: аргументы процесса видны всем на сервере
+		printf '%s' "$url" | qrencode -t ansiutf8 -m 2 | sed 's/^/  /'
+	else
+		printf '  QR-кода нет. Чтобы он появился: apt-get install -y qrencode, затем cdn link\n'
+	fi
+	printf '\n%s\n\n' "$url"
+}
+how_to_connect() {
+	say "1. Откройте Happ, v2rayNG или Incy и нажмите «+»."
+	say "2. Отсканируйте QR-код или вставьте ссылку."
+	say "3. Включите VPN."
+}
+
+cmd_link() {
+	case "${1:-}" in
+		--vless) vless_link; return ;;
+		'') top "cdn · подключение" ;;
+		--new)
+			top "cdn · новая ссылка"
+			new_secrets || die "Xray не создал ключи, ссылка осталась прежней"
+			write_conf
+			restart_server
+			ok "Старая ссылка отключена, по ней больше не подключиться"
+			say "Удалите её в приложениях и добавьте новую."
+			gap
+			;;
+		*) die "Есть cdn link, cdn link --new и cdn link --vless" ;;
+	esac
+	how_to_connect
+	bottom "Ссылка одна на все ваши устройства. Не публикуйте её."
+	show_link
+}
+
+cmd_set() {
+	local r name changed=0 refresh=0 given=() names=(CDN_HOST CDN_ADDRESS)
+	declare -A old
+	for r in "${TUNABLES[@]}"; do row "$r" && names+=("$T_VAR"); done
+	for name in "${names[@]}"; do old[$name]=${!name}; done
+	case "${1:-}" in
+		'')
+			have_tty || die "Без терминала укажите значения сразу: cdn set xmux.maxConcurrency=8-16"
+			top "cdn · настройки XHTTP"
+			say "Enter оставляет значение в скобках."
+			ask_tunables ""
+			gap
+			;;
+		--default) set_defaults; top "cdn · настройки XHTTP" ;;
+		*)
+			for r in "$@"; do
+				name=${r%%=*}
+				[ "$name" != CDN_PORT ] ||
+					die "Порт меняет установщик: повторите команду установки, а перед ней напишите CDN_PORT=новый_порт"
+				if [[ $r != *=* ]] || { ! find_tunable "$name" && [[ $name != CDN_HOST && $name != CDN_ADDRESS ]]; }; then
+					bad "Не понимаю «$r». Нужно ИМЯ=ЗНАЧЕНИЕ, имена такие:"
+					for name in "${TUNABLES[@]}"; do row "$name" && say "  $T_NAME=$T_DEF" >&2; done
+					say "  CDN_HOST=адрес ресурса из панели CDN" >&2
+					say "  CDN_ADDRESS=адрес для телефонов, если он другой" >&2
+					exit 1
+				fi
+				assign "$name" "${r#*=}" || die "$WHY. Ничего не изменено."
+				! find_tunable "$name" || given+=("$T_VAR")
+			done
+			settle_limits "${given[@]}" || die "$WHY. Ничего не изменено."
+			top "cdn · настройки XHTTP"
+			;;
+	esac
+	for name in "${names[@]}"; do
+		[ "${!name}" != "${old[$name]}" ] || continue
+		[ "$changed" = 1 ] || { write_conf; changed=1; }
+		find_tunable "$name" && r=$T_NAME || r=$name
+		ok "$r: ${old[$name]:-нет} → ${!name:-нет}"
+		case "$name" in
+			SC_MAX_BUFFERED_POSTS) ;; # это значение нужно только серверу
+			CDN_HOST) refresh=2 ;;
+			*) [ "$refresh" = 2 ] || refresh=1 ;;
+		esac
+	done
+	if [ "$changed" = 0 ]; then
+		printf '  └ Ничего не изменилось\n\n'
+		return
+	fi
+	restart_server
+	say "Сервер перезапущен, телефоны переподключатся сами."
+	case "$refresh" in
+		0) bottom "Готово. Подписку обновлять не нужно." ;;
+		1) bottom "Теперь обновите подписку в приложении. Ссылка прежняя." ;;
+		2) bottom "Адрес сменился, и ссылка тоже. Добавьте новую: cdn link" ;;
+	esac
+	echo
+}
+
+cmd_status() {
+	local x="работает" w="работает" pid mem="" r changed="" ver
+	xray_up || x="не работает"
+	web_up || w="не работает"
+	pid=$(systemctl show -p MainPID --value cdn 2>/dev/null)
+	[ ! -r "/proc/${pid:-0}/status" ] || mem=$(awk '/^VmRSS/ { printf ", память %d МБ", $2 / 1024 }' "/proc/$pid/status")
+	ver=$("$XRAY" version 2>/dev/null | awk 'NR == 1 { print $2 }')
+	for r in "${TUNABLES[@]}"; do
+		row "$r"
+		[ "${!T_VAR}" = "$T_DEF" ] || changed+="$T_NAME=${!T_VAR} (по умолчанию $T_DEF)"$'\n'
+	done
+	top "cdn · состояние"
+	say "$(pad "Xray" 14)$x${ver:+, версия $ver}$mem"
+	say "$(pad "nginx" 14)$w, порт $CDN_PORT"
+	say "$(pad "Адрес CDN" 14)$CDN_HOST"
+	[ -z "$CDN_ADDRESS" ] || say "$(pad "Подключение" 14)$CDN_ADDRESS"
+	if [ -z "$changed" ]; then
+		say "$(pad "Настройки" 14)по умолчанию"
+	else
+		say "Настройки, которые вы изменили:"
+		while IFS= read -r r; do [ -z "$r" ] || say "  $r"; done <<<"$changed"
+	fi
+	if [ "$x$w" = "работаетработает" ]; then
+		bottom "Проверить весь путь через CDN: cdn check"
+		echo
+		return 0
+	fi
+	bottom "Запустить заново: systemctl restart cdn. Журнал: journalctl -u cdn -u cdn-web -n 50"
+	echo
+	return 1
+}
+
+commands() {
+	say "cdn link           QR-код и ссылка"
+	say "cdn link --new     новая ссылка, старая перестанет работать"
+	say "cdn link --vless   ссылка для приложений без подписок"
+	say "cdn status         состояние сервера"
+	say "cdn check          проверить весь путь через CDN"
+	say "cdn set            изменить настройки XHTTP"
+}
+
+main() {
+	# обрыв SSH присылает сигнал дважды, второй не должен прервать уборку
+	trap 'trap "" INT TERM HUP; cleanup' EXIT
+	trap 'echo; exit 130' INT TERM HUP
+	case "${1:-}" in
+		run) cmd_run ;;
+		web) cmd_web ;;
+		link) load_conf; cmd_link "${2:-}" ;;
+		status) load_conf; cmd_status ;;
+		set) load_conf; shift; cmd_set "$@" ;;
+		check)
+			load_conf
+			top "cdn · проверка"
+			if run_checks; then bottom "Всё работает"; echo; else bottom "Проверка не пройдена"; echo; exit 1; fi
+			;;
+		'' | help | -h | --help) top "cdn · команды"; commands; bottom "Подробнее: $REPO_URL"; echo ;;
+		*) top "cdn · нет команды «$1»"; commands; bottom "Выберите одну из этих"; echo; exit 2 ;;
+	esac
+}
+
+# install.sh подключает этот файл через source, тогда main не нужен
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	main "$@"
+fi
