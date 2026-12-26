@@ -40,7 +40,7 @@ TUNABLES=(
 	# Следующие три меняют соединение на новое, и любая не 0 может оборвать большую отправку: Xray 26.12
 	# считает отправку занятой только на первом её соединении, а второе закрывает вместе с кусками в пути.
 	# После 1000 запросов соединение закрывает сам CDN, такую смену Xray проходит без обрыва
-	'xmux.cMaxReuseTimes|XMUX_C_MAX_REUSE_TIMES|0|0|10000|range|потоков на соединение, не 0 может рвать отправки в Xray 26.12'
+	'xmux.cMaxReuseTimes|XMUX_C_MAX_REUSE_TIMES|0|10|10000|range|потоков на соединение, не 0 может рвать отправки в Xray 26.12'
 	'xmux.hMaxRequestTimes|XMUX_H_MAX_REQUEST_TIMES|0|100|900|range|запросов на соединение, не 0 может рвать отправки в Xray 26.12'
 	'xmux.hMaxReusableSecs|XMUX_H_MAX_REUSABLE_SECS|0|60|3000|range|секунд на соединение, не 0 может рвать отправки в Xray 26.12'
 	'xmux.hKeepAlivePeriod|XMUX_H_KEEP_ALIVE_PERIOD|0|0|60|number|проверка связи, секунд, 0: как в браузере'

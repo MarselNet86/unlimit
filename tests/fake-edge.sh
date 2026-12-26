@@ -231,8 +231,8 @@ edge_conf() {
 	[ -n "$ms" ] && delay="auth_request /__delay;"
 	[ -z "$(fault_get keep-cancelled)" ] || cancelled=on
 	if [ -n "$(fault_get drop-held)" ]; then
-		# второй адрес, тот же самый: без него край не повторил бы кусок, который ушёл в новое соединение
-		[ "$(fault_get drop-held)" != fresh ] || again="server $origin max_fails=0;"
+		# тот же адрес ещё три раза: край повторяет кусок, даже если соединение оборвалось несколько раз подряд
+		[ "$(fault_get drop-held)" != fresh ] || again="server $origin max_fails=0; server $origin max_fails=0; server $origin max_fails=0;"
 		# куски отправки (/путь/сессия/номер) идут с отдельного адреса и со своим запасом соединений,
 		# чтобы не перепутать их со скачиваниями
 		pass="https://\$up"
