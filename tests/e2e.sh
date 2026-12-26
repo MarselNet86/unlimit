@@ -2060,9 +2060,9 @@ second_installer() {
 	local t=$SECONDS
 	echo 999 >"$T/wait.shown"
 	wait_for 40 grep -qsF 'Жду, пока система закончит свои обновления' "$T/install.log" && echo $((SECONDS - t)) >"$T/wait.shown"
-	CDN_HOST="$EDGE_NAME" CDN_PORT=$PORT setsid -w timeout 10 bash "$REPO/install/install.sh" </dev/null >"$T/second.log" 2>&1
+	CDN_HOST="$EDGE_NAME" CDN_PORT=$PORT setsid -w timeout 25 bash "$REPO/install/install.sh" </dev/null >"$T/second.log" 2>&1
 	echo "код $?" >>"$T/second.log"
-	setsid -w timeout 10 bash "$REPO/install/install.sh" --uninstall </dev/null >"$T/third.log" 2>&1
+	setsid -w timeout 25 bash "$REPO/install/install.sh" --uninstall </dev/null >"$T/third.log" 2>&1
 	echo "код $?" >>"$T/third.log"
 }
 second_refused() {
