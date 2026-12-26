@@ -1692,6 +1692,14 @@ scenario_slow() {
 	done
 	edge_fault off
 
+	section "Край теряет соединения, в которые кусок только что ушёл, и сам повторяет его на другом"
+	edge_fault drop-held fresh
+	for core in $CORE_OLD $CORE_NEW; do
+		check "Xray $core: соединился" start_json "$core" || continue
+		check "Xray $core: 40 МБ получателю, который читает 600 КБ/с, дошли" dropped_ok
+	done
+	edge_fault off
+
 	section "20 отправок по 40 МБ получателям, которые читают 100 КБ/с"
 	for core in $CORE_OLD $CORE_NEW; do
 		check "Xray $core: соединился" start_json "$core" || continue
@@ -1785,7 +1793,8 @@ ssh_answers() {
 	else
 		greet=$(timeout 5 echo SSH)
 	fi
-	[[ $greet == SSH* ]]
+	# так отвечает новый OpenSSH адресу, который часто подключается и не входит: сервер жив
+	[[ $greet == SSH* || $greet == "Not allowed at this time"* ]]
 }
 reachable_under_load() {
 	local end pid lost=0 all=0 kills

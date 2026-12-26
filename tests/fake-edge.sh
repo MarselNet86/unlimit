@@ -15,7 +15,10 @@
 #   cache          в панели включено кэширование без оглядки на заголовки сервера
 #   ignore-query   в панели включено «не учитывать параметры запроса»
 #   drop-held      раз в секунду край теряет одно соединение с сервером, в котором кусок отправки
-#                  получил ответ 200 и ждёт дальше (не работает с EDGE_NETNS=1)
+#                  получил ответ 200 и ждёт дальше (не работает с EDGE_NETNS=1). Со значением fresh:
+#                  соединение, в которое кусок только что ушёл; край повторяет его на другом
+#   keep-cancelled край не сообщает серверу, что телефон отменил запрос, и запрос остаётся открытым.
+#                  В nginx такой запрос ещё и занимает один из 128 потоков соединения с телефоном
 #   latency ЧИСЛО  каждый запрос идёт дольше на столько миллисекунд
 #
 # Переменные: EDGE_NAMES (имена через пробел, первое основное), EDGE_ORIGIN_PORT (8443),
@@ -33,10 +36,10 @@
 #     повторно и закрываются после 40 с простоя
 #   - если сервер закрыл такое соединение, не ответив, запрос повторяется на новом
 #   - серверу добавляются X-Real-IP, X-Forwarded-*, CDN-Loop
-#   - если телефон отключился, пока сервер молчит, сервер об этом не узнаёт: запрос остаётся открытым.
-#     Настоящий край так же держит и ответы, которые уже идут, здесь они закрываются
 #   - 128 потоков в соединении, после 1000 запросов соединение закрывается
 #   - раз в 10 минут край обновляется и рвёт соединения старше 30 с, здесь по команде renew
+# Иначе, чем измерено: настоящий край не сообщает серверу, что телефон отключился, здесь это включает
+# keep-cancelled. Занимают ли там отменённые запросы потоки телефона, не измерено.
 # Строже, чем измерено: без X-Accel-Buffering: no ответ буферизуется, как в nginx по умолчанию.
 set -uo pipefail
 
@@ -47,7 +50,7 @@ EDGE_NAME=${EDGE_NAMES%% *}
 EDGE_ORIGIN_PORT=${EDGE_ORIGIN_PORT:-8443}
 EDGE_NETNS=${EDGE_NETNS:-0}
 EDGE_CA=/usr/local/share/ca-certificates/cdn-test-ca.crt
-FAULTS="origin-down origin-silent cache ignore-query drop-held latency"
+FAULTS="origin-down origin-silent cache ignore-query drop-held keep-cancelled latency"
 
 # Адреса имитации. «Телефон» живёт в своём сетевом пространстве без маршрута по умолчанию:
 # ему доступен только край, поэтому всё, что он скачал, прошло через туннель
@@ -205,7 +208,7 @@ ca_up() {
 fault_get() { sed -n "s/^$1=//p" "$EDGE/faults" 2>/dev/null; }
 
 edge_conf() {
-	local listen http2="" origin key ignore="" delay="" ms pass=https://origin pieces=""
+	local listen http2="" origin key ignore="" delay="" ms pass=https://origin pieces="" again="" cancelled=off
 	if [ "$EDGE_NETNS" = 1 ]; then
 		listen="listen 443 ssl" origin=$IP_HOST:$EDGE_ORIGIN_PORT
 	else
@@ -226,13 +229,16 @@ edge_conf() {
 		ignore="proxy_ignore_headers Cache-Control Expires X-Accel-Expires Set-Cookie; proxy_cache_valid any 1h;"
 	ms=$(fault_get latency)
 	[ -n "$ms" ] && delay="auth_request /__delay;"
+	[ -z "$(fault_get keep-cancelled)" ] || cancelled=on
 	if [ -n "$(fault_get drop-held)" ]; then
+		# второй адрес, тот же самый: без него край не повторил бы кусок, который ушёл в новое соединение
+		[ "$(fault_get drop-held)" != fresh ] || again="server $origin max_fails=0;"
 		# куски отправки (/путь/сессия/номер) идут с отдельного адреса и со своим запасом соединений,
 		# чтобы не перепутать их со скачиваниями
 		pass="https://\$up"
 		pieces="map \$uri \$up { default origin; ~/[0-9]+\$ pieces; }
 	map \$uri \$from { default 127.0.0.1; ~/[0-9]+\$ 127.0.0.2; }
-	upstream pieces { server $origin; keepalive 64; keepalive_requests 100000; keepalive_timeout 40s; }
+	upstream pieces { server $origin max_fails=0; $again keepalive 64; keepalive_requests 100000; keepalive_timeout 40s; }
 	proxy_bind \$from;"
 	fi
 	cat <<EOF
@@ -307,7 +313,7 @@ http {
 			proxy_connect_timeout 5s;
 			proxy_read_timeout 5s;
 			proxy_request_buffering on;
-			proxy_ignore_client_abort on;
+			proxy_ignore_client_abort $cancelled;
 			proxy_cache edge;
 			proxy_cache_key $key;
 			proxy_cache_lock on;
@@ -406,13 +412,14 @@ edge_fault() {
 # drop_held: пока поломка включена, раз в секунду рвёт одно соединение, по которому край ничего не слал
 # больше 4 секунд, а от сервера недавно что-то пришло: кусок ждёт, и сервер держит его нулями
 drop_held() {
-	local port
+	local port fresh=0
+	[ "$(fault_get drop-held)" != fresh ] || fresh=1
 	: >>"$EDGE/dropped"
 	while [ -n "$(fault_get drop-held)" ]; do
-		port=$(ss -OHtni state established "src 127.0.0.2 and dport = :$EDGE_ORIGIN_PORT" | awk '
+		port=$(ss -OHtni state established "src 127.0.0.2 and dport = :$EDGE_ORIGIN_PORT" | awk -v fresh=$fresh '
 			match($0, /lastsnd:[0-9]+/) { sent = substr($0, RSTART + 8, RLENGTH - 8) }
 			match($0, /lastrcv:[0-9]+/) { got = substr($0, RSTART + 8, RLENGTH - 8) }
-			sent > 4000 && got < 3500 { n = split($3, a, ":"); print a[n] }
+			(fresh ? sent < 700 && got > sent + 100 && got < 60000 : sent > 4000 && got < 3500) { n = split($3, a, ":"); print a[n] }
 			{ sent = 0; got = 99999 }' | shuf -n 1)
 		if [ -n "$port" ]; then
 			ss -K state established "src 127.0.0.2 and sport = :$port" && echo "$port" >>"$EDGE/dropped"

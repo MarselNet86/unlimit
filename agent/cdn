@@ -382,8 +382,9 @@ local function serve(uri, size, cost)
 		if not started then reply("502 Bad Gateway", "Connection: close\r\nContent-Length: 0") end
 		-- Xray не замечает, что мы ушли, и держит кусок до конца сессии, поэтому считаем его, пока Xray его
 		-- не отпустит. Если телефон получил ошибку, сессию закрываем: без этого куска её не продолжить.
-		-- А после начатого ответа 200 кусок для телефона принят, и обрыв ответа ничему не мешает
-		if cost > 0 and not started then dead:set(session, true, 300) end
+		-- А после начатого ответа 200 кусок для телефона принят, и обрыв ответа ничему не мешает.
+		-- started == nil: ответ 200 не ушёл, CDN потерял это соединение раньше и сам повторит кусок на другом
+		if cost > 0 and started == false then dead:set(session, true, 300) end
 		while err == "timeout" do line, err = xray:receive("*l") end
 		xray:close()
 		return
