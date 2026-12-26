@@ -26,7 +26,9 @@ nginx80:до установки уже работает nginx с сайтом н
 ufw:включён файрвол ufw
 noipv6:в системе нет IPv6
 ram512:512 МБ памяти: всё работает, после перегрузки сервер поднимается сам
-slow:медленные получатели и память на 1 ГБ (долгий)
+slow:получатели медленнее телефона, память на 1 ГБ (долгий)
+overload:отправки забирают всю отведённую им память, 1 ГБ (долгий)
+capacity:замер: сколько выдерживает одна большая отправка (долгий)
 dpkglock:при запуске dpkg занят обновлением системы
 emptylists:пустые списки пакетов
 interactive:установка с вопросами, после адреса только Enter
@@ -1634,7 +1636,15 @@ scenario_slow() {
 		check "Xray $core: после этого обычная отправка 20 МБ проходит" up_ok 20
 		check "Xray $core: и отправка медленному получателю тоже" slow_dest_ok 5 200
 	done
+	client_stop
+	check "Нехватки памяти у служб не было" no_oom
+	check "cdn check: код 0" cdn_check
+}
 
+scenario_overload() {
+	local core pids
+	one_gb_install || return
+	basic
 	section "Отправки обрываются и начинаются снова, пока не займут всю отведённую им память"
 	for core in $CORE_OLD $CORE_NEW; do
 		check "Xray $core: соединился" start_json "$core" || continue
@@ -1661,7 +1671,13 @@ scenario_slow() {
 	done
 	client_stop
 	check "Кроме этих двух служб, система никого не убила" only_ours_killed
+	check "cdn check: код 0" cdn_check
+}
 
+# числа для документации: сколько выдерживает одна отправка
+scenario_capacity() {
+	one_gb_install || return
+	basic
 	section "Замер: 100 МБ получателю, который читает 600 КБ/с"
 	check "Службы запущены заново" clean_restart 977920 && big_slow "1 ГБ"
 	client_stop

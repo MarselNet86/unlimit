@@ -45,7 +45,7 @@ vm_stop() { limactl stop "$@" "$VM" >>"$LOG.vm" 2>&1; }
 
 vm_up() {
 	local memory=1 f
-	case "$SCEN" in ram512) memory=0.5 ;; slow) memory=2 ;; esac
+	case "$SCEN" in ram512) memory=0.5 ;; slow | overload | capacity) memory=2 ;; esac
 	for _ in 1 2; do
 		limactl clone --tty=false --memory "$memory" "$CDN_VM_IMAGES$SYS" "$VM" >>"$LOG.vm" 2>&1 || return 1
 		CREATED=1
