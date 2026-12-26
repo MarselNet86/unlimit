@@ -1583,7 +1583,7 @@ limits_fit() {
 	# shellcheck disable=SC2016
 	hold=$(sed -n 's/.*set \$cdn_hold \([0-9]*\);.*/\1/p' /run/cdn-web/nginx.conf | head -n 1)
 	echo "Xray до $((max / 1048576)) МБ, куски до $((${hold:-0} / 1048576)) МБ, nginx до $(($(prop cdn-web.service MemoryMax) / 1048576)) МБ"
-	[ "$(prop cdn-web.service MemoryMax)" -le $(($1 * 1024 / 4)) ] || return 1
+	[ "$(prop cdn-web.service MemoryMax)" -le $(($1 * 1024 * 35 / 100)) ] || return 1
 	[ "$max" -lt $(($1 * 1024 * 7 / 10)) ] && [ "$max" -gt $(($1 * 1024 * 4 / 10)) ] && [ "${hold:-0}" = $(($1 * 1024 / 6)) ]
 }
 # настоящая память машины вместо подставленной

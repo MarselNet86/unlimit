@@ -356,10 +356,10 @@ EOF
 
 install_units() {
 	local mem web
-	# Xray отдаём до 60% памяти, но не больше 4 ГБ, nginx до 25% и 2 ГБ. Много больших отправок на медленные
+	# Xray отдаём до 60% памяти, но не больше 4 ГБ, nginx до 35% и 2 ГБ. Много больших отправок на медленные
 	# серверы могут занять её всю, тогда systemd перезапустит службу, а сам сервер останется жив
 	mem=$(awk '/^MemTotal/ { m = int($2 / 1024 * 0.6); print (m > 4096 ? 4096 : m) }' /proc/meminfo)
-	web=$(awk '/^MemTotal/ { m = int($2 / 1024 * 0.25); print (m > 2048 ? 2048 : m) }' /proc/meminfo)
+	web=$(awk '/^MemTotal/ { m = int($2 / 1024 * 0.35); print (m > 2048 ? 2048 : m) }' /proc/meminfo)
 	put "$UNITS/cdn.service" 644 "[Unit]
 Description=cdn: Xray
 Wants=network-online.target cdn-web.service
