@@ -121,7 +121,7 @@ check_port() {
 		say "Выберите для cdn другой порт, например $other:" >&2
 	fi
 	say "  $(again "CDN_PORT=$other")" >&2
-	say "и укажите его в панели CDN: источник https://ваш-домен:$other" >&2
+	say "и укажите его в панели CDN: источник https://<IP этого сервера>:$other" >&2
 	exit 1
 }
 
@@ -277,7 +277,6 @@ apply_env() {
 given() { [[ " ${GIVEN[*]%%=*} " == *" $1 "* ]]; }
 
 ask_host() {
-	say "Нужен домен с A-записью на этот сервер: $(server_ip)"
 	say "Источник в панели CDN: $(origin_url)"
 	if ! given CDN_HOST; then
 		have_tty || die "Не указан адрес CDN. Без терминала: $(again "CDN_HOST=top123.mwscdn.ru")"
