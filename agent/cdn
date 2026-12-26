@@ -346,7 +346,7 @@ end
 -- true: ответ отдан целиком, по соединению можно принимать следующий запрос
 local function serve(uri, size, cost)
 	local xray, started, held, line, err = ngx.socket.tcp(), false, false, nil, nil
-	local session = uri:sub(#path + 2):match("^[^/?]+") or ""
+	local session = uri:sub(#path + 1):match("^[^/?]+") or ""
 	xray:settimeouts(3000, 60000, 3000)
 	-- больше, чем выдержит память: этот запрос прочитать, не передавать и ответить ошибкой. Первыми
 	-- отказываем большим кускам, потом маленьким (с них начинается новое соединение), потом скачиваниям
@@ -380,9 +380,10 @@ local function serve(uri, size, cost)
 	if not line or not line:find("^HTTP/1%.%d 200") then
 		-- начатый ответ просто обрывается, и телефон тоже видит ошибку
 		if not started then reply("502 Bad Gateway", "Connection: close\r\nContent-Length: 0") end
-		-- Xray не замечает, что мы ушли, и держит кусок до конца сессии. Поэтому сессию закрываем,
-		-- а кусок считаем, пока Xray его не отпустит
-		if cost > 0 then dead:set(session, true, 300) end
+		-- Xray не замечает, что мы ушли, и держит кусок до конца сессии, поэтому считаем его, пока Xray его
+		-- не отпустит. Если телефон получил ошибку, сессию закрываем: без этого куска её не продолжить.
+		-- А после начатого ответа 200 кусок для телефона принят, и обрыв ответа ничему не мешает
+		if cost > 0 and not started then dead:set(session, true, 300) end
 		while err == "timeout" do line, err = xray:receive("*l") end
 		xray:close()
 		return
